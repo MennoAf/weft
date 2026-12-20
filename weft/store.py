@@ -851,11 +851,19 @@ async def count_by_vector(
     topic: str | None = None,
     project_id: str | None = None,
     agent_id: str | None = None,
+    user_id: str | None = None,
     sources: list[str] | None = None,
     include_agent_provenance: bool = True,
     include_pending_review: bool = False,
+    facet_boost_project_id: str | None = None,
 ) -> int:
-    """Count total memories matching a vector search (same filters as search_by_vector, no LIMIT)."""
+    """Count total memories matching a vector search (same filters as search_by_vector, no LIMIT).
+
+    user_id and facet_boost_project_id mirror search_by_vector so the count
+    covers the same universe the search drew results from: when
+    facet_boost_project_id is set the hard project_id wall is dropped (the
+    boost itself only affects ranking, not which rows match).
+    """
     conditions = ["embedding IS NOT NULL"]
     params: list = []
     idx = 1
@@ -887,7 +895,10 @@ async def count_by_vector(
         params.append(topic)
         idx += 1
 
-    if project_id is not None:
+    # Facet-boost path: no project wall — mirror search_by_vector so the
+    # count matches the universe the search surfaced results from.
+    # Catalog path: project_id wall is kept for hard scoping.
+    if facet_boost_project_id is None and project_id is not None:
         conditions.append(f"(project_id = ${idx} OR project_id IS NULL)")
         params.append(project_id)
         idx += 1
@@ -896,6 +907,23 @@ async def count_by_vector(
         conditions.append(f"(agent_id = ${idx} OR agent_id IS NULL)")
         params.append(agent_id)
         idx += 1
+
+    if user_id is not None:
+        # Match owner-scoped + system-global rows, plus rows in workspaces
+        # where the caller is a member. Mirrors memories_select RLS (mig 36)
+        # and search_by_vector so total_matches cannot contradict the
+        # returned results on the user axis.
+        conditions.append(
+            f"(user_id = ${idx} OR user_id = ${idx + 1} OR ("
+            f"workspace_id IS NOT NULL AND EXISTS ("
+            f"SELECT 1 FROM workspace_members wm "
+            f"WHERE wm.workspace_id = memories.workspace_id "
+            f"AND wm.member_identity->>'user_id' = ${idx}"
+            f")))"
+        )
+        params.append(user_id)
+        params.append(SYSTEM_GLOBAL_USER_ID)
+        idx += 2
 
     if sources:
         conditions.append(f"source = ANY(${idx}::text[])")
