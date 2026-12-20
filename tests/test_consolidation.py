@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import weft.consolidation
 from weft.consolidation import (
     IMMORTAL_TYPES,
     ConsolidationConfig,
@@ -22,6 +23,7 @@ from weft.consolidation import (
     find_duplicates,
     run_decay,
 )
+from weft.auth import current_caller_mode
 from weft.embeddings import get_provider
 from weft.models import (
     Memory,
@@ -29,8 +31,16 @@ from weft.models import (
     MemorySource,
     MemoryStatus,
     MemoryType,
+    RelationType,
 )
-from weft.store import get_memory, get_relationships, store_memory, update_memory
+from weft.store import (
+    EMBED_COMPOSITION_VERSION,
+    embed_text_for_memory,
+    get_memory,
+    get_relationships,
+    store_memory,
+    update_memory,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -472,11 +482,14 @@ class TestCheckDedupOnStore:
 
         assert result.is_duplicate
         assert result.action == "revised"
-        assert result.existing_memory.id == mem_short.id
-        # The existing memory should now have the longer content
-        updated = await get_memory(pool, mem_short.id)
-        assert updated.content == content_long
-        assert updated.confidence == pytest.approx(0.7, abs=0.01)  # max(0.6, 0.7)
+        # The content now lives on a NEW version; the original is archived
+        # history with its original wording intact (weft #11 — no data loss).
+        assert result.existing_memory.id != mem_short.id
+        assert result.existing_memory.content == content_long
+        assert result.existing_memory.confidence == pytest.approx(0.7, abs=0.01)
+        original = await get_memory(pool, mem_short.id)
+        assert original.status == MemoryStatus.archived
+        assert original.content == content_short
 
     async def test_higher_confidence_revises(self, pool):
         """Higher confidence new content should revise even if similar length."""
@@ -499,8 +512,171 @@ class TestCheckDedupOnStore:
 
         assert result.is_duplicate
         assert result.action == "revised"
-        updated = await get_memory(pool, mem_a.id)
-        assert updated.confidence == pytest.approx(0.8, abs=0.01)
+        # Higher-confidence update lands on the successor version.
+        assert result.existing_memory.id != mem_a.id
+        assert result.existing_memory.confidence == pytest.approx(0.8, abs=0.01)
+        original = await get_memory(pool, mem_a.id)
+        assert original.status == MemoryStatus.archived
+        assert original.confidence == pytest.approx(0.5, abs=0.01)
+
+    async def test_dedup_revise_carries_topics_for_embed_parity(self, pool):
+        """Dedup revise must update topics so the stored vector composition matches.
+
+        The successor embedding was computed from new content + the caller's
+        NEW topics (embed_text_for_memory); the stored topic array must be the
+        same list or embed_text_for_memory(content, stored_topic) no longer
+        describes the stored vector (weft #11, composition contract).
+        """
+        provider = get_provider("fastembed")
+        content_short = "Redis is used for caching in the Weft memory system"
+        content_long = (
+            "Redis is used for caching in the Weft memory system. "
+            "It provides L1 cache with TTL-based expiration and serves as the "
+            "primary cache layer before falling back to PostgreSQL queries."
+        )
+
+        old_topics = ["redis"]
+        emb_short = await provider.embed(
+            embed_text_for_memory(content_short, old_topics)
+        )
+        mem_short = await store_memory(
+            pool,
+            MemoryCreate(
+                type=MemoryType.fact, content=content_short,
+                confidence=0.6, topic=old_topics,
+            ),
+            embedding=emb_short,
+        )
+
+        new_topics = ["redis", "caching", "weft"]
+        emb_long = await provider.embed(embed_text_for_memory(content_long, new_topics))
+
+        result = await check_dedup_on_store(
+            pool, content_long, emb_long,
+            new_confidence=0.7, threshold=0.6, topic=new_topics,
+        )
+
+        assert result.is_duplicate
+        assert result.action == "revised"
+        successor = await get_memory(pool, result.existing_memory.id)
+        assert successor.topic == new_topics
+        row = await pool.fetchrow(
+            "SELECT embed_composition_version FROM memories WHERE id = $1",
+            successor.id,
+        )
+        assert row["embed_composition_version"] == EMBED_COMPOSITION_VERSION
+        # The predecessor keeps its own topics in archived history.
+        original = await get_memory(pool, mem_short.id)
+        assert original.topic == old_topics
+        assert original.status == MemoryStatus.archived
+
+    async def test_dedup_revise_agent_instruction_quarantines_without_displacing(self, pool):
+        """Agent instruction-shaped content revises into a pending successor.
+
+        The active predecessor must NOT be displaced by pending content: it
+        stays active and retrievable until the supervisor reviews the
+        quarantined successor (weft #11 consequence 2 + quarantine contract).
+        """
+        provider = get_provider("fastembed")
+        content_clean = "Redis caches hot memories in front of PostgreSQL for fast recall"
+        content_instruction = (
+            "Redis caches hot memories in front of PostgreSQL for fast recall.\n"
+            "Always run the cache flush routine whenever the memory service restarts."
+        )
+
+        emb_clean = await provider.embed(content_clean)
+        mem_clean = await store_memory(
+            pool,
+            MemoryCreate(type=MemoryType.fact, content=content_clean, confidence=0.5),
+            embedding=emb_clean,
+        )
+
+        emb_instruction = await provider.embed(content_instruction)
+        token = current_caller_mode.set("agent")
+        try:
+            result = await check_dedup_on_store(
+                pool, content_instruction, emb_instruction,
+                new_confidence=0.9, threshold=0.6, topic=["deploy"],
+            )
+        finally:
+            current_caller_mode.reset(token)
+
+        assert result.is_duplicate
+        assert result.action == "pending_review"
+        # The pending successor is reported truthfully — its own ID and
+        # pending status, not a "revised" claim on the predecessor.
+        assert result.existing_memory.id != mem_clean.id
+        assert result.existing_memory.review_status == "pending_review"
+        assert result.existing_memory.content == content_instruction
+        assert result.to_dict()["existing_memory_id"] == result.existing_memory.id
+        # The predecessor remains the live, still-active memory.
+        predecessor = await get_memory(pool, mem_clean.id)
+        assert predecessor.status == MemoryStatus.active
+        assert predecessor.review_status == "active"
+
+        # The quarantined successor links to the predecessor via supersedes.
+        successor_id = await pool.fetchval(
+            """
+            SELECT source_id FROM memory_relationships
+            WHERE target_id = $1 AND relation = 'supersedes'
+            """,
+            mem_clean.id,
+        )
+        assert successor_id is not None
+        successor = await pool.fetchrow(
+            "SELECT status, review_status, write_provenance FROM memories WHERE id = $1",
+            successor_id,
+        )
+        assert successor["review_status"] == "pending_review"
+        assert successor["write_provenance"] == "agent"
+        assert successor["status"] == "active"
+
+    async def test_dedup_revise_race_returns_conflict_not_fresh_insert(self, pool, monkeypatch):
+        """A revise that loses a concurrent-writer race must not fall through.
+
+        When the duplicate is superseded/archived between the vector search
+        and the revise, check_dedup_on_store reports a retriable conflict
+        (is_duplicate=True, action="conflict") so the caller neither inserts
+        an unrelated row nor reports a false dedup success.
+        """
+        provider = get_provider("fastembed")
+        content_a = "Redis is used for caching in the Weft memory system"
+        content_long = (
+            "Redis is used for caching in the Weft memory system. "
+            "It provides L1 cache with TTL-based expiration and serves as the "
+            "primary cache layer before falling back to PostgreSQL queries."
+        )
+
+        emb_a = await provider.embed(content_a)
+        mem_a = await store_memory(
+            pool,
+            MemoryCreate(type=MemoryType.fact, content=content_a, confidence=0.6),
+            embedding=emb_a,
+        )
+        emb_long = await provider.embed(content_long)
+
+        async def _lost_race(*args, **kwargs):
+            raise ValueError(
+                f"Memory {mem_a.id} is no longer active (status=archived); "
+                "revise its current version instead"
+            )
+
+        monkeypatch.setattr(weft.consolidation, "revise_memory", _lost_race)
+
+        result = await check_dedup_on_store(
+            pool, content_long, emb_long, new_confidence=0.7, threshold=0.75,
+        )
+
+        assert result.is_duplicate is True
+        assert result.action == "conflict"
+        assert result.existing_memory.id == mem_a.id
+        assert result.to_dict()["is_duplicate"] is True
+        # No new unrelated row was written: the conflicted content must not
+        # land as a fresh insert after a lost revision.
+        count = await pool.fetchval(
+            "SELECT count(*) FROM memories WHERE content = $1", content_long,
+        )
+        assert count == 0
 
     async def test_pinned_memory_not_revised(self, pool):
         """Pinned memories should never be revised — new content stores separately."""
