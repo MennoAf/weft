@@ -26,17 +26,29 @@ from weft.store import store_memory
 # Shared test secret
 _SECRET = "test-supabase-jwt-secret-32chars!"
 
+# Audience enforced by weft.auth (Supabase user-token default).
+_AUDIENCE = "authenticated"
+
 
 def _make_jwt(sub: str = "test-user-uuid", **extra_claims) -> str:
-    """Build a signed JWT for testing."""
-    payload = {"sub": sub, "exp": int(time.time()) + 3600, **extra_claims}
+    """Build a signed JWT for testing (default audience: ``authenticated``)."""
+    payload = {
+        "sub": sub,
+        "exp": int(time.time()) + 3600,
+        "aud": extra_claims.pop("aud", _AUDIENCE),
+        **extra_claims,
+    }
     return pyjwt.encode(payload, _SECRET, algorithm="HS256")
 
 
 @pytest.fixture(autouse=True)
 def _set_jwt_secret():
     _reset_auth()
-    with patch.dict("os.environ", {"SUPABASE_JWT_SECRET": _SECRET}):
+    env = {
+        "SUPABASE_JWT_SECRET": _SECRET,
+        "SUPABASE_JWT_AUDIENCE": _AUDIENCE,
+    }
+    with patch.dict("os.environ", env):
         yield
     _reset_auth()
 
@@ -302,7 +314,7 @@ async def test_malformed_jwt_degrades_to_null(pool, auth_header):
 async def test_expired_jwt_degrades_to_null(pool):
     """Expired JWT → NULL user_id, graceful degradation."""
     expired_token = pyjwt.encode(
-        {"sub": "user-expired", "exp": int(time.time()) - 100},
+        {"sub": "user-expired", "exp": int(time.time()) - 100, "aud": _AUDIENCE},
         _SECRET,
         algorithm="HS256",
     )
@@ -320,10 +332,22 @@ async def test_expired_jwt_degrades_to_null(pool):
 async def test_wrong_secret_degrades_to_null(pool):
     """JWT signed with wrong secret → NULL user_id."""
     token = pyjwt.encode(
-        {"sub": "user-wrong-secret", "exp": int(time.time()) + 3600},
+        {
+            "sub": "user-wrong-secret",
+            "exp": int(time.time()) + 3600,
+            "aud": _AUDIENCE,
+        },
         "completely-wrong-secret-key!!!!!",
         algorithm="HS256",
     )
+    user_id = extract_user_id_from_header(f"Bearer {token}")
+    assert user_id is None
+
+
+async def test_wrong_audience_degrades_to_null(pool):
+    """JWT whose audience belongs to another service on the same Supabase
+    project → NULL user_id (public #21 audience enforcement)."""
+    token = _make_jwt(sub="user-wrong-aud", aud="other-service")
     user_id = extract_user_id_from_header(f"Bearer {token}")
     assert user_id is None
 

@@ -12,6 +12,11 @@ Supports two verification modes (checked in order):
    public key is fetched automatically.
 2. **Shared secret (symmetric, HS256)** — legacy mode.  Set
    SUPABASE_JWT_SECRET to the project's JWT secret.
+
+Both modes verify the JWT ``aud`` claim against the configured audience:
+SUPABASE_JWT_AUDIENCE if set, otherwise ``"authenticated"`` — the audience
+Supabase puts on user access tokens (see https://supabase.com/docs/guides/auth/jwt-fields).
+Override it only for deployments whose tokens carry a custom audience.
 """
 
 from __future__ import annotations
@@ -113,6 +118,12 @@ def parse_caller_mode_header(header_value: str | None) -> CallerMode:
 _jwk_client: PyJWKClient | None = None
 _jwt_secret: str | None = None
 _auth_mode: str | None = None  # "jwks", "secret", or None
+_jwt_audience: str | None = None
+
+# Supabase user access tokens carry ``aud: "authenticated"`` (logged-in
+# users); ``anon`` tokens have no ``sub`` and are rejected regardless.
+# https://supabase.com/docs/guides/auth/jwt-fields
+DEFAULT_JWT_AUDIENCE = "authenticated"
 
 
 def _init_auth() -> None:
@@ -124,11 +135,18 @@ def _init_auth() -> None:
     1. SUPABASE_JWKS_URL — explicit JWKS endpoint
     2. SUPABASE_URL — derive JWKS endpoint as <url>/auth/v1/.well-known/jwks.json
     3. SUPABASE_JWT_SECRET — legacy HS256 symmetric secret
+
+    Also resolves SUPABASE_JWT_AUDIENCE once (used by both verification
+    modes); unset or empty falls back to DEFAULT_JWT_AUDIENCE.
     """
-    global _jwk_client, _jwt_secret, _auth_mode
+    global _jwk_client, _jwt_secret, _auth_mode, _jwt_audience
 
     if _auth_mode is not None:
         return  # already initialized
+
+    _jwt_audience = (
+        os.environ.get("SUPABASE_JWT_AUDIENCE") or DEFAULT_JWT_AUDIENCE
+    )
 
     # Option 1: Explicit JWKS URL
     jwks_url = os.environ.get("SUPABASE_JWKS_URL")
@@ -185,6 +203,12 @@ def extract_user_id(token: str) -> str | None:
     malformed token rather than raising. This ensures unauthenticated
     requests proceed with global-only visibility (user_id=NULL rows).
 
+    The ``aud`` claim must match the configured audience
+    (SUPABASE_JWT_AUDIENCE, default ``"authenticated"``); missing or
+    mismatched audiences reject the token — this keeps tokens issued for
+    other services on the same Supabase project from becoming Weft
+    identities.
+
     Parameters
     ----------
     token:
@@ -204,7 +228,8 @@ def extract_user_id(token: str) -> str | None:
                 token,
                 signing_key.key,
                 algorithms=["RS256", "ES256", "EdDSA"],
-                options={"require": ["sub", "exp"], "verify_aud": False},
+                audience=_jwt_audience,
+                options={"require": ["sub", "exp"]},
             )
         else:
             # Legacy symmetric verification
@@ -212,7 +237,8 @@ def extract_user_id(token: str) -> str | None:
                 token,
                 _jwt_secret,
                 algorithms=["HS256"],
-                options={"require": ["sub", "exp"], "verify_aud": False},
+                audience=_jwt_audience,
+                options={"require": ["sub", "exp"]},
             )
 
         # Harden against confused-deputy risk between our own OAuth access
@@ -268,7 +294,8 @@ def extract_user_id_from_header(auth_header: str | None) -> str | None:
 
 def _reset_auth() -> None:
     """Reset auth state — only for testing."""
-    global _jwk_client, _jwt_secret, _auth_mode
+    global _jwk_client, _jwt_secret, _auth_mode, _jwt_audience
     _jwk_client = None
     _jwt_secret = None
     _auth_mode = None
+    _jwt_audience = None

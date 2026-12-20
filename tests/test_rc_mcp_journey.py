@@ -168,6 +168,23 @@ def _install_workflow_fakes(
                 # Simulate the orchestration bug this contract must reject:
                 # initialize during the first restart, before redis and app.
                 initialize("url", owner_bearer, 1.0)
+        if operation[:9] == [
+            "exec", "--interactive=false", "-T", "app",
+            "/app/.venv/bin/python", "-m", "weft", "tokens", "issue",
+        ]:
+            # Model `weft tokens issue` printing the plaintext token once on
+            # stdout; the fixture value is not a real credential.
+            stdout = (
+                "Token: distinct-owner-token\n"
+                f"Hash:  {'a' * 64}\n"
+                "User:  synthetic-distinct-owner\n"
+                "Mode:  supervisor\n"
+                f"Label: {operation[operation.index('--label') + 1]}\n"
+                "\n"
+                "Store this token now — it will not be shown again. "
+                "Use the hash to revoke later.\n"
+            )
+            return subprocess.CompletedProcess(operation, 0, stdout, "")
         return subprocess.CompletedProcess(operation, 0, "", "")
 
     def initialize(_base_url, bearer, _timeout):
@@ -196,10 +213,6 @@ def _install_workflow_fakes(
     def call(_base_url, _headers, bearer, tool, arguments, _request_id, _timeout):
         nonlocal handoff, cleanup_ready
         tool_calls.append((tool, dict(arguments)))
-        if tool == "weft_token_issue":
-            if bearer != owner_bearer:
-                raise AssertionError("only the tracked owner may issue an isolation token")
-            return {"token": "distinct-owner-token"}
         if tool == "weft_remember":
             memory_id = "weft-fact" if arguments.get("type") == "fact" else OLD_ID
             memory_type = arguments.get("type", "preference")
@@ -284,6 +297,21 @@ def test_full_mocked_rc13_journey_proves_calls_and_unique_cleanup(tmp_path: Path
     assert any(tool == "weft_revise" and args.get("memory_id") == OLD_ID for tool, args in tool_calls)
     assert any(tool == "weft_relate" and args.get("relation") == "supersedes" for tool, args in tool_calls)
     assert any(tool == "weft_forget" and args.get("hard") is True for tool, args in tool_calls)
+    # MCP issuance is self-only: the isolated second owner must be provisioned
+    # through the in-container CLI, and no MCP call may mint another owner's
+    # token.
+    assert all(tool != "weft_token_issue" for tool, _ in tool_calls)
+    token_issue_commands = [
+        operation for operation in compose_calls
+        if operation[5:9] == ["-m", "weft", "tokens", "issue"]
+    ]
+    assert len(token_issue_commands) == 1
+    command = token_issue_commands[0]
+    assert command[command.index("--user-id") + 1]
+    assert command[command.index("--mode") + 1] == "supervisor"
+    # The plaintext credential is delivered on the command's stdout only; the
+    # command line itself carries no token material.
+    assert "distinct-owner-token" not in command
 
 
 def test_broken_lineage_fails_closed_and_still_cleans_registered_ids(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

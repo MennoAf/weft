@@ -17,9 +17,11 @@ import pytest
 from weft import credentials as credentials_module
 from weft.credentials import (
     LEGACY_ENV_KEY_LABEL,
+    SYSTEM_SENTINEL_USER_ID,
     TOKEN_PREFIX,
     TokenRow,
     bootstrap_legacy_api_key,
+    is_usable_owner_identity,
     issue_token,
     list_tokens,
     lookup_token,
@@ -408,3 +410,63 @@ async def test_lookup_does_not_warn_for_non_legacy_rows(pool, caplog):
         r for r in caplog.records if "Legacy WEFT_API_KEY" in r.message
     ]
     assert legacy_warnings == []
+
+
+# --- Public review #12: atomic owner restriction on revoke ----------------
+
+
+@pytest.mark.asyncio
+async def test_revoke_with_matching_owner_flips_token(pool):
+    """The MCP self-only path passes owner_user_id; a matching owner
+    revokes its own row normally."""
+    plaintext, row = await issue_token(pool, user_id="u-own", caller_mode="agent")
+
+    assert await revoke_token(pool, row.token_hash, owner_user_id="u-own") is True
+    assert await lookup_token(pool, plaintext) is None
+
+
+@pytest.mark.asyncio
+async def test_revoke_with_foreign_owner_leaves_token_live(pool):
+    """The ownership check and the revoke flip are one atomic UPDATE: a
+    foreign owner can't flip the row, and the credential stays resolvable
+    for its real owner."""
+    plaintext, row = await issue_token(pool, user_id="u-real", caller_mode="agent")
+
+    assert await revoke_token(pool, row.token_hash, owner_user_id="u-other") is False
+
+    found = await lookup_token(pool, plaintext)
+    assert found is not None
+    assert found.user_id == "u-real"
+
+
+@pytest.mark.asyncio
+async def test_revoke_owner_none_keeps_admin_path(pool):
+    """owner_user_id=None stays the unrestricted operator path — the
+    local ``weft tokens`` CLI administers any hash regardless of owner."""
+    plaintext, row = await issue_token(
+        pool, user_id="u-admin-target", caller_mode="agent",
+    )
+
+    assert await revoke_token(pool, row.token_hash) is True
+    assert await lookup_token(pool, plaintext) is None
+
+
+@pytest.mark.asyncio
+async def test_revoke_refuses_unusable_owner(pool):
+    """Blank and sentinel owners are refused outright — a caller that
+    slipped past the MCP gate can't launder an unusable owner into an
+    unrestricted revoke."""
+    _, row = await issue_token(pool, user_id="u-real", caller_mode="agent")
+
+    assert await revoke_token(pool, row.token_hash, owner_user_id="") is False
+    assert await revoke_token(
+        pool, row.token_hash, owner_user_id=SYSTEM_SENTINEL_USER_ID,
+    ) is False
+
+
+def test_is_usable_owner_identity_fail_closed():
+    """Missing identity and the system sentinel are never usable owners."""
+    assert is_usable_owner_identity("u-real") is True
+    assert is_usable_owner_identity(None) is False
+    assert is_usable_owner_identity("") is False
+    assert is_usable_owner_identity(SYSTEM_SENTINEL_USER_ID) is False
