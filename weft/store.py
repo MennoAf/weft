@@ -960,12 +960,20 @@ async def update_memory(
     project_id: str | None = _UNSET,
     review_after: datetime | None = _UNSET,
 ) -> Memory | None:
-    """Update mutable fields of a memory. Returns updated Memory or None."""
+    """Update mutable fields and return the updated Memory or None.
+
+    Changes to content or the ordered topic list clear the stored vector
+    unless the caller supplies a replacement embedding.
+    """
     sets = ["updated_at = now()"]
     params: list = []
     idx = 1
 
+    content_idx: int | None = None
+    topic_idx: int | None = None
+
     if content is not None:
+        content_idx = idx
         sets.append(f"content = ${idx}")
         params.append(content)
         idx += 1
@@ -989,9 +997,25 @@ async def update_memory(
         idx += 1
 
     if topic is not None:
+        topic_idx = idx
         sets.append(f"topic = ${idx}")
         params.append(topic)
         idx += 1
+
+    # Compare against the row being updated, not an earlier snapshot. Only
+    # changed inputs invalidate the vector; reembed_table can repair NULLs
+    # without a composition version change.
+    if embedding is None and (content is not None or topic is not None):
+        changed = []
+        if content_idx is not None:
+            changed.append(f"content IS DISTINCT FROM ${content_idx}")
+        if topic_idx is not None:
+            changed.append(f"topic IS DISTINCT FROM ${topic_idx}")
+        sets.append(
+            "embedding = CASE WHEN "
+            + " OR ".join(changed)
+            + " THEN NULL ELSE embedding END"
+        )
 
     if embedding is not None:
         sets.append(f"embedding = ${idx}::vector")
