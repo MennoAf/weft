@@ -3569,6 +3569,15 @@ async def weft_board_act(
     This call never mutates state beyond the one named write tool's own
     effect plus the triage-event append; it does not itself run the L1
     feedback engine (see the scheduled/manual `run_feedback_pass`)."""
+    # Delegating surface: the allowlist dispatches store-layer writes
+    # directly, so an operator-only delegated tool (alert_dismiss,
+    # trigger_delete, trigger_fire) must be gated here or the direct
+    # handler's gate is bypassable. Tracker triage stays agent-allowed.
+    if is_operator_only_tool(tool):
+        blocked = _operator_gate("weft_board_act", delegated_tool=tool)
+        if blocked is not None:
+            return blocked
+
     try:
         from weft.board import act
 
@@ -4438,7 +4447,13 @@ async def weft_alert_create(
         '2026-03-21T10:00:00+00:00'). Past times fire on next scheduler tick.
     channel: 'log' (default) or 'slack'.
     channel_target: required when channel='slack' (e.g. '#alerts').
-    payload: optional JSON-serializable dict of extra data."""
+    payload: optional JSON-serializable dict of extra data.
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_alert_create")
+    if blocked is not None:
+        return blocked
+
     try:
         from datetime import datetime, timezone
 
@@ -4563,7 +4578,13 @@ async def weft_alert_dismiss(ctx: Context, alert_id: str) -> dict:
     """Dismiss a pending alert by ID. Prevents it from firing.
 
     Returns success=True if dismissed, success=False if not found or
-    already dismissed/fired."""
+    already dismissed/fired.
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_alert_dismiss")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.alerts import dismiss_alert
 
@@ -4599,7 +4620,12 @@ async def weft_alert_suppress(
                 Use weft_alert_list to inspect existing keys.
     hours:      how long to suppress; must be > 0.
     reason:     optional human-readable reason ('on vacation', 'flapping').
-    """
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_alert_suppress")
+    if blocked is not None:
+        return blocked
+
     try:
         from datetime import datetime, timedelta, timezone
 
@@ -4647,7 +4673,12 @@ async def weft_alert_unsuppress(
 
     Returns success=True if a suppression was cleared (or no row existed
     with one), success=False if no state row found at all.
-    """
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_alert_unsuppress")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.alert_dedup import clear_suppression
         from weft.models import AlertType
@@ -5094,7 +5125,13 @@ async def weft_autonomy_set(
 
     tier: 'never' (hard stop), 'earned' (requires approval), or 'always' (safe zone).
     conditions: optional JSON dict of constraints (e.g. {"environment": "staging"}).
-    Default tier is 'never' — conservative by design."""
+    Default tier is 'never' — conservative by design.
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_autonomy_set")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.autonomy import ActionPolicyCreate, AutonomyTier, create_policy
 
@@ -5182,7 +5219,13 @@ async def weft_autonomy_calibrate(
 
     policy_id: the policy to calibrate (weft-... ID).
     new_tier: target tier — 'earned' or 'always'.
-    reason: why the tier is changing (recorded for audit trail)."""
+    reason: why the tier is changing (recorded for audit trail).
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_autonomy_calibrate")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.autonomy import AutonomyTier, list_calibration_events, update_policy_tier
 
@@ -5350,7 +5393,14 @@ async def weft_calibrate(
     tier promotion or demotion based on recent calibration history.
 
     outcome: 'approved', 'rejected', or 'modified'.
-    context: optional dict of extra metadata about the action."""
+    context: optional dict of extra metadata about the action.
+
+    Operator-only: refused for agent-mode callers — a fabricated 'approved'
+    event could promote the agent's own autonomy tier."""
+    blocked = _operator_gate("weft_calibrate")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.calibration import evaluate_tier_change, record_calibration
         from weft.models import CalibrationCreate, CalibrationOutcome
@@ -5507,7 +5557,13 @@ async def weft_degradation_set(
       low_confidence: {"threshold": 0.3}  (float 0.0-1.0)
       api_error:      {"max_errors": 5, "window_minutes": 10}
       context_decay:  {"max_age_hours": 24}
-      budget_breach:  {"max_tokens": 100000}"""
+      budget_breach:  {"max_tokens": 100000}
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_degradation_set")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.degradation import create_policy
         from weft.models import (
@@ -5884,7 +5940,15 @@ async def weft_trigger_fire(
     """Record that a trigger has fired. Increments fire_count and sets last_fired_at.
 
     If max_fires is reached, transitions status to 'fired' (one-shot complete).
-    Returns the updated trigger."""
+    Returns the updated trigger.
+
+    Operator-only: refused for agent-mode callers — inflating fire_count can
+    burn out a trigger (silence it once max_fires is reached). The scheduler
+    records real fires through the store layer, not this MCP tool."""
+    blocked = _operator_gate("weft_trigger_fire")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.triggers import record_fire
 
@@ -5905,7 +5969,13 @@ async def weft_trigger_delete(
     ctx: Context,
     trigger_id: str,
 ) -> dict:
-    """Permanently delete a proactive trigger."""
+    """Permanently delete a proactive trigger.
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_trigger_delete")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.triggers import delete_trigger
 
@@ -5939,7 +6009,14 @@ async def weft_workspace_create(
 
     Use the returned ``id`` as the ``workspace_id`` parameter on
     ``weft_remember`` to scope memories to this shared brain. Add other
-    user_ids with ``weft_workspace_add_member``."""
+    user_ids with ``weft_workspace_add_member``.
+
+    Operator-only: refused for agent-mode callers — shared-brain scopes are
+    part of the access-control surface."""
+    blocked = _operator_gate("weft_workspace_create")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.workspaces import create_workspace
         app: AppContext = ctx.request_context.lifespan_context
@@ -5966,7 +6043,13 @@ async def weft_workspace_add_member(
     user_id: str,
     role: str = "member",
 ) -> dict:
-    """Add a user to a workspace. Only the workspace owner can add members."""
+    """Add a user to a workspace. Only the workspace owner can add members.
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_workspace_add_member")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.workspaces import add_member
         app: AppContext = ctx.request_context.lifespan_context
@@ -5997,7 +6080,13 @@ async def weft_workspace_remove_member(
     user_id: str,
 ) -> dict:
     """Remove a user from a workspace. Only the owner can remove members.
-    The owner cannot be removed — delete the workspace instead."""
+    The owner cannot be removed — delete the workspace instead.
+
+    Operator-only: refused for agent-mode callers."""
+    blocked = _operator_gate("weft_workspace_remove_member")
+    if blocked is not None:
+        return blocked
+
     try:
         from weft.workspaces import remove_member
         app: AppContext = ctx.request_context.lifespan_context
@@ -6385,6 +6474,102 @@ async def weft_list_remove(
         return _input_error_response("weft_list_remove", e)
     except _DB_ERRORS as e:
         return _db_error_response("weft_list_remove", e)
+
+
+# ---------------------------------------------------------------------------
+# Operator-only tool gate (defensive permissions, GitHub issue #25).
+#
+# Trust model: agent-mode callers are untrusted write authority. Reads stay
+# open, memory/tracker/episode/entity-domain writes stay open, but writes
+# that change *authorization or control state* are operator-only:
+#
+# * autonomy tiers and calibration — an agent must not rewrite the tiers
+#   that govern what it is allowed to do;
+# * degradation policies — the system-health safety net must not be
+#   rewritten by the code it watches;
+# * alerts — the operator notification channel cannot be created, hidden,
+#   or silenced by the caller the alerts exist to warn about;
+# * trigger delete/fire — deleting or burning out (max_fires → 'fired') a
+#   proactive trigger silently kills operator-configured automation;
+# * workspace membership — shared-brain access control.
+#
+# Enforcement is per-handler, in the tool body, before the first side
+# effect (same pattern as ``weft_token_*`` and ``weft_quarantine_review``
+# below). Delegating surfaces must honor it too: ``weft_board_act`` checks
+# :func:`is_operator_only_tool` before dispatching an allowlisted write.
+# ---------------------------------------------------------------------------
+
+_OPERATOR_ONLY_TOOLS = frozenset({
+    # Autonomy / calibration: cannot change the tiers that govern the agent.
+    "weft_autonomy_set",
+    "weft_autonomy_calibrate",
+    "weft_calibrate",
+    # Degradation policies: the health safety net.
+    "weft_degradation_set",
+    # Alerts: the operator notification channel.
+    "weft_alert_create",
+    "weft_alert_dismiss",
+    "weft_alert_suppress",
+    "weft_alert_unsuppress",
+    # Trigger lifecycle: cannot kill or burn out operator automation.
+    "weft_trigger_delete",
+    "weft_trigger_fire",
+    # Workspace access control.
+    "weft_workspace_create",
+    "weft_workspace_add_member",
+    "weft_workspace_remove_member",
+})
+
+_OPERATOR_ONLY_TOOLS_ERROR = (
+    "This tool is operator-only. Agent-mode callers cannot change "
+    "autonomy tiers, calibration, degradation policies, alerts, "
+    "triggers, or workspace membership. Ask the operator to run it."
+)
+
+
+def is_operator_only_tool(tool_name: str) -> bool:
+    """Return True when *tool_name* is an operator-only write tool.
+
+    Delegating surfaces (``weft_board_act``) call this before dispatch so
+    gating a direct handler cannot be bypassed by firing the same store
+    write through an allowlisted delegation.
+    """
+    return tool_name in _OPERATOR_ONLY_TOOLS
+
+
+def _operator_gate(
+    tool_name: str, *, delegated_tool: str | None = None
+) -> dict | None:
+    """Return an error dict if the caller is in agent mode, else None.
+
+    The general-case sibling of :func:`_supervisor_gate` (which remains
+    specific to ``weft_token_*``). Call it at the top of an operator-only
+    handler, before any side effect. ``delegated_tool`` names the write
+    tool a delegating surface was about to fire, so the refusal identifies
+    the real target.
+    """
+    from weft.auth import is_agent_caller
+    if is_agent_caller():
+        if delegated_tool is not None:
+            logger.warning(
+                "agent-mode caller blocked from %s -> %s (operator-only gate)",
+                tool_name, delegated_tool,
+            )
+            return {
+                "error": (
+                    f"weft_board_act cannot fire {delegated_tool!r}: "
+                    f"{delegated_tool} is operator-only. "
+                    f"{_OPERATOR_ONLY_TOOLS_ERROR}"
+                ),
+                "tool": tool_name,
+                "delegated_tool": delegated_tool,
+            }
+        logger.warning(
+            "agent-mode caller blocked from %s (operator-only gate)",
+            tool_name,
+        )
+        return {"error": _OPERATOR_ONLY_TOOLS_ERROR, "tool": tool_name}
+    return None
 
 
 # ---------------------------------------------------------------------------

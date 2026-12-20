@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field
 
 from weft.db.connection import get_db
 from weft.models import _now, _weft_id
+from weft.schema import SYSTEM_GLOBAL_USER_ID
 
 logger = logging.getLogger(__name__)
 
@@ -175,8 +176,23 @@ async def get_cost_summary(
     until: datetime | None = None,
     entry_type: CostEntryType | None = None,
     project_id: str | None = None,
+    user_id: str | None = None,
+    scope_to_user: bool = False,
 ) -> CostSummary:
-    """Aggregate cost entries over a time window."""
+    """Aggregate cost entries over a time window.
+
+    User scoping: when ``scope_to_user`` is True the query adds an explicit
+    ``(user_id = $user_id OR user_id = SYSTEM_GLOBAL)`` predicate, mirroring
+    the migration-36 SELECT policy. This is defense-in-depth that does NOT
+    rely on RLS — required when the caller is a system/scheduler context that
+    may bypass RLS as the table owner (see the cost enforcement loop's
+    per-owner fan-out, public weft issue #22). When ``scope_to_user`` is False
+    (default) the behavior is unchanged: rows are filtered by RLS / the
+    caller's app.user_id only — correct for an authenticated per-request
+    caller. The sentinel (system-owned) entries are included on purpose: a
+    scoped owner's budget must match what that owner's own request-path
+    budget check sees.
+    """
     clauses = []
     params: list[Any] = []
     idx = 1
@@ -199,6 +215,13 @@ async def get_cost_summary(
     if project_id is not None:
         clauses.append(f"(project_id = ${idx} OR project_id IS NULL)")
         params.append(project_id)
+        idx += 1
+
+    if scope_to_user:
+        clauses.append(
+            f"(user_id = ${idx} OR user_id = '{SYSTEM_GLOBAL_USER_ID}')"
+        )
+        params.append(user_id)
         idx += 1
 
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -233,12 +256,27 @@ async def get_cost_summary(
 async def check_budget(
     pool: asyncpg.Pool,
     daily_limit_usd: float,
+    *,
+    user_id: str | None = None,
+    scope_to_user: bool = False,
 ) -> BudgetStatus:
-    """Check today's spending against a daily budget limit."""
+    """Check today's spending against a daily budget limit.
+
+    ``user_id`` / ``scope_to_user`` pass through to :func:`get_cost_summary`.
+    Scheduler callers MUST set ``scope_to_user=True`` with an explicit owner
+    (the enforcement loop's per-owner fan-out); without it, an unscoped
+    background query sees only SYSTEM_GLOBAL rows under the migration-36
+    policies and the budget reads ~$0.
+    """
     today_start = datetime.now(timezone.utc).replace(
         hour=0, minute=0, second=0, microsecond=0,
     )
-    summary = await get_cost_summary(pool, since=today_start)
+    summary = await get_cost_summary(
+        pool,
+        since=today_start,
+        user_id=user_id,
+        scope_to_user=scope_to_user,
+    )
     spent = summary.total_cost_usd
     pct = (spent / daily_limit_usd * 100) if daily_limit_usd > 0 else 0.0
 
