@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+import weft.consolidation
 from weft.consolidation import (
     IMMORTAL_TYPES,
     ConsolidationConfig,
@@ -601,9 +602,14 @@ class TestCheckDedupOnStore:
             current_caller_mode.reset(token)
 
         assert result.is_duplicate
-        assert result.action == "revised"
-        # The predecessor is returned as the live, still-active memory.
-        assert result.existing_memory.id == mem_clean.id
+        assert result.action == "pending_review"
+        # The pending successor is reported truthfully — its own ID and
+        # pending status, not a "revised" claim on the predecessor.
+        assert result.existing_memory.id != mem_clean.id
+        assert result.existing_memory.review_status == "pending_review"
+        assert result.existing_memory.content == content_instruction
+        assert result.to_dict()["existing_memory_id"] == result.existing_memory.id
+        # The predecessor remains the live, still-active memory.
         predecessor = await get_memory(pool, mem_clean.id)
         assert predecessor.status == MemoryStatus.active
         assert predecessor.review_status == "active"
@@ -624,6 +630,53 @@ class TestCheckDedupOnStore:
         assert successor["review_status"] == "pending_review"
         assert successor["write_provenance"] == "agent"
         assert successor["status"] == "active"
+
+    async def test_dedup_revise_race_returns_conflict_not_fresh_insert(self, pool, monkeypatch):
+        """A revise that loses a concurrent-writer race must not fall through.
+
+        When the duplicate is superseded/archived between the vector search
+        and the revise, check_dedup_on_store reports a retriable conflict
+        (is_duplicate=True, action="conflict") so the caller neither inserts
+        an unrelated row nor reports a false dedup success.
+        """
+        provider = get_provider("fastembed")
+        content_a = "Redis is used for caching in the Weft memory system"
+        content_long = (
+            "Redis is used for caching in the Weft memory system. "
+            "It provides L1 cache with TTL-based expiration and serves as the "
+            "primary cache layer before falling back to PostgreSQL queries."
+        )
+
+        emb_a = await provider.embed(content_a)
+        mem_a = await store_memory(
+            pool,
+            MemoryCreate(type=MemoryType.fact, content=content_a, confidence=0.6),
+            embedding=emb_a,
+        )
+        emb_long = await provider.embed(content_long)
+
+        async def _lost_race(*args, **kwargs):
+            raise ValueError(
+                f"Memory {mem_a.id} is no longer active (status=archived); "
+                "revise its current version instead"
+            )
+
+        monkeypatch.setattr(weft.consolidation, "revise_memory", _lost_race)
+
+        result = await check_dedup_on_store(
+            pool, content_long, emb_long, new_confidence=0.7, threshold=0.75,
+        )
+
+        assert result.is_duplicate is True
+        assert result.action == "conflict"
+        assert result.existing_memory.id == mem_a.id
+        assert result.to_dict()["is_duplicate"] is True
+        # No new unrelated row was written: the conflicted content must not
+        # land as a fresh insert after a lost revision.
+        count = await pool.fetchval(
+            "SELECT count(*) FROM memories WHERE content = $1", content_long,
+        )
+        assert count == 0
 
     async def test_pinned_memory_not_revised(self, pool):
         """Pinned memories should never be revised — new content stores separately."""

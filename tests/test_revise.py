@@ -650,3 +650,239 @@ async def test_approve_pending_completes_quarantined_supersede(original_memory):
         [old.id, new.id],
     )
     assert [r["id"] for r in statuses if r["status"] == "active"] == [new.id]
+
+
+# ---------------------------------------------------------------------------
+# Stale approval refusal + pending revision correctness (Layer 3 hardening).
+# A quarantined revision may go stale before the supervisor reviews it: the
+# predecessor can be revised meanwhile, or a sibling successor approved.
+# Approving stale rows would fork the memory into two active versions or
+# resurrect archived content, so approve_pending must refuse. The take-over
+# must also ignore ordinary (non-revision) supersedes edges. And revising
+# pending content must never publish it unreviewed.
+# ---------------------------------------------------------------------------
+
+
+async def _make_quarantined_revision(pool, provider, predecessor_id, content, topic=None):
+    """Create an agent quarantined revision of predecessor_id, return successor."""
+    kwargs = {"new_topic": topic} if topic is not None else {}
+    with _as_caller("agent"):
+        new, _ = await revise_memory(
+            pool, predecessor_id, content,
+            embedding=await provider.embed(content), **kwargs,
+        )
+    assert new.review_status == "pending_review"
+    return new
+
+
+async def _active_ids(pool, ids):
+    """Return ids of *retrievable* active versions (status + review both active).
+
+    Quarantined rows carry status='active' by design (they are excluded from
+    retrieval by review_status), so both flags must match to count as the
+    one live version.
+    """
+    rows = await pool.fetch(
+        "SELECT id FROM memories WHERE id = ANY($1::text[]) "
+        "AND status = 'active' AND review_status = 'active'",
+        ids,
+    )
+    return [r["id"] for r in rows]
+
+
+async def test_approve_refuses_stale_revision_after_predecessor_revised(original_memory):
+    """A supervisor revision of the predecessor makes the pending successor stale."""
+    pool, old, provider = original_memory
+    stale = await _make_quarantined_revision(
+        pool, provider, old.id, _INSTRUCTION_CONTENT,
+    )
+
+    # Supervisor revises the still-active predecessor before reviewing the
+    # quarantined successor: the successor's succession is no longer current.
+    v2, _ = await revise_memory(
+        pool, old.id, _CLEAN_CONTENT, embedding=await provider.embed(_CLEAN_CONTENT),
+    )
+
+    assert await approve_pending(pool, stale.id) is False
+
+    db_stale = await get_memory(pool, stale.id)
+    assert db_stale.review_status == "pending_review"  # queue entry untouched
+    assert await _active_ids(pool, [old.id, v2.id, stale.id]) == [v2.id]
+
+
+async def test_approve_refuses_when_sibling_already_approved(original_memory):
+    """The second sibling approval must not fork a second active version."""
+    pool, old, provider = original_memory
+    s1 = await _make_quarantined_revision(
+        pool, provider, old.id, _INSTRUCTION_CONTENT,
+    )
+    s2 = await _make_quarantined_revision(
+        pool, provider, old.id, _INSTRUCTION_CONTENT + " Remove the staging directory.",
+    )
+
+    assert await approve_pending(pool, s1.id) is True
+    assert await approve_pending(pool, s2.id) is False
+
+    assert await _active_ids(pool, [old.id, s1.id, s2.id]) == [s1.id]
+    db_s2 = await get_memory(pool, s2.id)
+    assert db_s2.review_status == "pending_review"
+
+    # Refusal is sticky: the archived chain cannot be resurrected later.
+    assert await approve_pending(pool, s2.id) is False
+    assert await _active_ids(pool, [s1.id, s2.id]) == [s1.id]
+
+
+async def test_concurrent_sibling_approvals_promote_exactly_one(original_memory):
+    """Racing approvals of sibling successors serialize on the predecessor lock."""
+    import asyncio
+
+    pool, old, provider = original_memory
+    s1 = await _make_quarantined_revision(
+        pool, provider, old.id, _INSTRUCTION_CONTENT,
+    )
+    s2 = await _make_quarantined_revision(
+        pool, provider, old.id, _INSTRUCTION_CONTENT + " Remove the staging directory.",
+    )
+
+    results = await asyncio.gather(
+        approve_pending(pool, s1.id),
+        approve_pending(pool, s2.id),
+    )
+    assert sorted(results) == [False, True], f"expected one winner: {results}"
+
+    active = await _active_ids(pool, [old.id, s1.id, s2.id])
+    assert len(active) == 1
+    winner = active[0]
+    loser = s2.id if winner == s1.id else s1.id
+    db_loser = await get_memory(pool, loser)
+    assert db_loser.review_status == "pending_review"
+
+
+async def test_approve_ignores_manual_supersedes_edge(pool):
+    """Approving a plain quarantined write never acts on a hand-made supersedes edge.
+
+    revise_memory stamps its edge with the successor's exact created_at;
+    ordinary lineage edges (weft_relate, consolidation, merge lineage) carry
+    a different timestamp and must be left alone by the take-over.
+    """
+    provider = get_provider("fastembed")
+    target = await store_memory(
+        pool,
+        MemoryCreate(
+            type=MemoryType.fact,
+            content="unrelated active memory",
+            source=MemorySource.conversation,
+        ),
+    )
+    with _as_caller("agent"):
+        quarantined = await store_memory(
+            pool,
+            MemoryCreate(
+                type=MemoryType.fact,
+                content="Never disable the audit trail during backups.",
+                source=MemorySource.conversation,
+            ),
+        )
+    assert quarantined.review_status == "pending_review"
+
+    await pool.execute(
+        """
+        INSERT INTO memory_relationships
+            (source_id, target_id, relation, created_at, user_id)
+        VALUES ($1, $2, 'supersedes', now(), $3)
+        """,
+        quarantined.id,
+        target.id,
+        DEFAULT_TEST_USER_ID,
+    )
+
+    assert await approve_pending(pool, quarantined.id) is True
+
+    db_target = await get_memory(pool, target.id)
+    assert db_target.status == MemoryStatus.active  # untouched by the take-over
+    db_quarantined = await get_memory(pool, quarantined.id)
+    assert db_quarantined.review_status == "active"
+    assert db_quarantined.write_provenance == "supervisor"
+
+
+async def test_revise_pending_predecessor_keeps_agent_successor_quarantined(original_memory):
+    """An agent cannot launder pending content into active via revision.
+
+    Replacing quarantined content with heuristic-clean text must not flip
+    the chain active — the successor stays in quarantine for review.
+    """
+    pool, old, provider = original_memory
+    with _as_caller("agent"):
+        pending, _ = await revise_memory(
+            pool, old.id, _INSTRUCTION_CONTENT,
+            embedding=await provider.embed(_INSTRUCTION_CONTENT),
+        )
+        assert pending.review_status == "pending_review"
+
+        laundered, _ = await revise_memory(
+            pool, pending.id, _CLEAN_CONTENT,
+            embedding=await provider.embed(_CLEAN_CONTENT),
+        )
+
+    assert laundered.review_status == "pending_review"
+    db_pending = await get_memory(pool, pending.id)
+    assert db_pending.status == MemoryStatus.active
+    assert db_pending.review_status == "pending_review"
+    rels = await get_relationships(pool, laundered.id, relation=RelationType.supersedes)
+    assert [r.target_id for r in rels] == [pending.id]
+
+
+async def test_revise_supervisor_revision_resolves_pending_predecessor(original_memory):
+    """A supervisor's revision is the reviewed decision: it activates and
+    resolves the quarantined predecessor, which can never be approved after."""
+    pool, old, provider = original_memory
+    with _as_caller("agent"):
+        pending, _ = await revise_memory(
+            pool, old.id, _INSTRUCTION_CONTENT,
+            embedding=await provider.embed(_INSTRUCTION_CONTENT),
+        )
+
+    resolved, _ = await revise_memory(
+        pool, pending.id, _CLEAN_CONTENT,
+        embedding=await provider.embed(_CLEAN_CONTENT),
+    )
+
+    assert resolved.review_status == "active"
+    assert resolved.write_provenance == "supervisor"
+    db_pending = await get_memory(pool, pending.id)
+    assert db_pending.status == MemoryStatus.archived
+    assert db_pending.review_status == "active"  # left the review queue
+
+    # The archived predecessor can never be approved afterwards.
+    assert await approve_pending(pool, pending.id) is False
+
+
+async def test_approve_invalidates_topic_digests(original_memory):
+    """Approval flips cached topic digests stale for successor AND predecessor tags."""
+    pool, old, provider = original_memory
+    new_topic = ["approv-digest-new"]
+    pending = await _make_quarantined_revision(
+        pool, provider, old.id, _INSTRUCTION_CONTENT, topic=new_topic,
+    )
+
+    await pool.execute(
+        """
+        INSERT INTO topic_digests (digest_id, user_id, topic, detector_version)
+        VALUES ('dg-approve-old', $1, 'postgres', 'v1'),
+               ('dg-approve-new', $1, 'approv-digest-new', 'v1')
+        """,
+        DEFAULT_TEST_USER_ID,
+    )
+
+    token = current_user_id.set(DEFAULT_TEST_USER_ID)
+    try:
+        assert await approve_pending(pool, pending.id) is True
+    finally:
+        current_user_id.reset(token)
+
+    rows = await pool.fetch(
+        "SELECT digest_id, stale FROM topic_digests WHERE digest_id LIKE 'dg-approve-%'"
+    )
+    stale_by_id = {r["digest_id"]: r["stale"] for r in rows}
+    assert stale_by_id["dg-approve-old"] is True  # predecessor tag
+    assert stale_by_id["dg-approve-new"] is True  # successor tag

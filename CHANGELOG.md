@@ -8,6 +8,8 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- When `weft_remember` revises a near duplicate, it now saves a new version instead of overwriting the original. A revision awaiting review leaves the previous version available for recall. Concurrent edits cannot silently replace a newer version (#11, part of #28).
+
 - Agent-gating is no longer limited to the credential tools: the 13 operator-only control-plane writes (`weft_autonomy_set`, `weft_autonomy_calibrate`, `weft_calibrate`, `weft_degradation_set`, `weft_alert_create/dismiss/suppress/unsuppress`, `weft_trigger_delete/fire`, and workspace create/add/remove member) now refuse agent-mode callers before any side effect, and `weft_board_act` cannot delegate them. The operator-only surface, trust model, and residual paths are documented in `docs/operator-permissions.md` (GitHub issue #25).
 
 ## [1.0.0rc2] - 2026-11-01

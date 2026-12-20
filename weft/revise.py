@@ -16,6 +16,10 @@ Revision workflow:
    (``review_status='pending_review'``). Pending content must never displace
    the retrievable active predecessor; :func:`weft.quarantine.approve_pending`
    archives the predecessor when the supervisor later promotes the successor.
+5. Keep quarantined content quarantined across revisions: revising a
+   ``pending_review`` memory as an agent caller yields another
+   ``pending_review`` successor, so unreviewed content can never activate
+   itself by replacing its own quarantined version.
 """
 
 from __future__ import annotations
@@ -44,6 +48,10 @@ logger = logging.getLogger(__name__)
 _UNSET = object()
 
 
+class RevisionTopicChanged(ValueError):
+    """The inherited tags changed while the embedding was being computed."""
+
+
 async def revise_memory(
     pool: asyncpg.Pool,
     memory_id: str,
@@ -52,6 +60,7 @@ async def revise_memory(
     embedding: list[float] | None = None,
     new_confidence: float | None = None,
     new_topic: list[str] | None = None,
+    expected_topic: list[str] | None = None,
     new_type: MemoryType | None = None,
     new_project_id: str | None = _UNSET,
     new_pinned: bool | None = _UNSET,
@@ -62,7 +71,9 @@ async def revise_memory(
 
     Returns (new_memory, predecessor_memory). The predecessor is archived
     unless the new version was quarantined (``new_memory.review_status ==
-    'pending_review'``), in which case it stays active.
+    'pending_review'``), in which case it stays active. Revising a
+    quarantined (``pending_review``) memory as an agent caller quarantines
+    the successor too — pending content cannot promote itself to active.
 
     Raises ValueError if the memory is not found, or if it is no longer the
     active version (a concurrent revision superseded it — retry against the
@@ -88,11 +99,15 @@ async def revise_memory(
                 )
                 if current_status is None:
                     raise ValueError(f"Memory {memory_id} not found")
+                if current_status == "active":
+                    raise ValueError(f"Memory {memory_id} is not writable by this caller")
                 raise ValueError(
                     f"Memory {memory_id} is no longer active (status={current_status}); "
                     "revise its current version instead"
                 )
             old = _row_to_memory(row)
+            if expected_topic is not None and (old.topic or []) != expected_topic:
+                raise RevisionTopicChanged("Memory topics changed during revision; retry the edit")
 
             resolved_review = old.review_after if review_after is _UNSET else review_after
             resolved_type = new_type if new_type is not None else old.type
@@ -120,6 +135,22 @@ async def revise_memory(
                 review_status = "pending_review"
                 logger.info(
                     "revise_memory: quarantined revision as pending_review (id=%s)",
+                    new_id,
+                )
+            if old.review_status == "pending_review" and write_provenance == "agent":
+                # Pending correctness: quarantined content cannot be
+                # laundered into an active version through revision. An
+                # agent whose quarantined write is revised must not flip
+                # the chain to active just because the replacement text
+                # slips past the instruction-shape heuristic — the
+                # successor stays pending so the supervisor's approve /
+                # reject / merge decision still governs. (A supervisor
+                # revising pending content is itself the review decision,
+                # so its revision activates normally below.)
+                review_status = "pending_review"
+                logger.info(
+                    "revise_memory: pending predecessor keeps successor in "
+                    "quarantine (id=%s)",
                     new_id,
                 )
 
@@ -182,9 +213,14 @@ async def revise_memory(
                 # it then) or rejects it (hard-delete, predecessor untouched).
                 pass
             else:
-                # 3. Archive the old memory
+                # 3. Archive the old memory. review_status is resolved
+                # alongside so a predecessor that was itself pending_review
+                # (resolved by a supervisor's revision) leaves the review
+                # queue instead of sitting there as an unapprovable
+                # archived row.
                 await conn.execute(
-                    "UPDATE memories SET status = 'archived', updated_at = now() "
+                    "UPDATE memories SET status = 'archived', review_status = 'active', "
+                    "updated_at = now() "
                     "WHERE id = $1 AND status = 'active'",
                     old.id,
                 )

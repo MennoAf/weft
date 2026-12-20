@@ -791,7 +791,7 @@ class DedupResult:
     is_duplicate: bool
     existing_memory: Memory | None = None
     similarity: float = 0.0
-    action: str = "stored"  # "stored" | "revised" | "deduplicated" | "facet_appended" | "merge_candidate"
+    action: str = "stored"  # "stored" | "revised" | "deduplicated" | "facet_appended" | "merge_candidate" | "pending_review" | "conflict"
 
     def to_dict(self) -> dict:
         d: dict = {"action": self.action, "is_duplicate": self.is_duplicate}
@@ -844,6 +844,14 @@ async def check_dedup_on_store(
     from so ``embed_text_for_memory(content, topic)`` matches the stored
     vector; None inherits the predecessor's topics). A quarantined successor
     does not displace the active predecessor — it awaits supervisor review.
+
+    Race and quarantine reporting: if the predecessor is superseded, archived,
+    or deleted between the vector search and the revise, the result carries
+    ``action="conflict"`` (``is_duplicate=True``) — a retriable conflict the
+    caller must surface instead of storing a fresh unrelated row. A
+    quarantined successor is reported with ``action="pending_review"`` and
+    the pending row itself (its ID and ``review_status``), not the
+    predecessor.
 
     Pinned memories are never revised or auto-merged — new content stores separately.
     Returns DedupResult with is_duplicate=False if no match found.
@@ -971,27 +979,38 @@ async def check_dedup_on_store(
                 new_topic=topic,
             )
         except ValueError as exc:
-            # The row was superseded or archived between the vector search and
-            # the revise (race with a concurrent revision or consolidation
-            # decay). Fall through so the caller stores the new memory
-            # normally — dedup will catch it on the next write.
+            # The row was superseded, archived, or deleted between the vector
+            # search and the revise (race with a concurrent revision or
+            # consolidation decay). Do NOT fall through to a fresh insert —
+            # that would store an unrelated duplicate of content that belongs
+            # on the current active version. Report a retriable conflict;
+            # is_duplicate=True also keeps any caller from storing a new row.
             logger.info(
-                "Pre-insert dedup: revise skipped for %s (%s); storing new memory",
+                "Pre-insert dedup: revise of %s lost a concurrent-writer race "
+                "(%s); returning retriable conflict",
                 existing.id, exc,
             )
-            return DedupResult(is_duplicate=False)
+            return DedupResult(
+                is_duplicate=True,
+                existing_memory=existing,
+                similarity=sim,
+                action="conflict",
+            )
         if revised.review_status == "pending_review":
-            # Quarantined successor: the active predecessor was NOT displaced
-            # and remains the retrievable memory until supervisor approval.
+            # Quarantined successor: the content was written, but as a
+            # pending row — the active predecessor was NOT displaced and
+            # remains the retrievable memory until supervisor approval.
+            # Report the pending row truthfully: its own ID and status,
+            # not a "revised" action pointing at the predecessor.
             logger.info(
                 "Pre-insert dedup: revision of %s quarantined as %s (sim=%.3f)",
                 existing.id, revised.id, sim,
             )
             return DedupResult(
                 is_duplicate=True,
-                existing_memory=existing,
+                existing_memory=revised,
                 similarity=sim,
-                action="revised",
+                action="pending_review",
             )
         logger.info(
             "Pre-insert dedup: revised %s -> %s (sim=%.3f, new content %d chars)",

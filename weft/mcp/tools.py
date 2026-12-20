@@ -717,6 +717,17 @@ async def weft_remember(
                     project_id=resolved_project,
                     topic=create.topic,
                 )
+                if dedup.action == "conflict":
+                    # A concurrent writer superseded/archived the duplicate
+                    # between the vector search and the revise. Surface a
+                    # retriable conflict rather than inserting an unrelated
+                    # row or reporting a false dedup success.
+                    raise ValueError(
+                        "dedup write conflict: duplicate "
+                        f"{dedup.existing_memory.id} was superseded or archived "
+                        "during the pre-insert revise; retry the write against "
+                        "the current active version"
+                    )
                 if dedup.is_duplicate:
                     # facet_appended (cross-project auto-merge) or within-project dedup
                     result = dedup.existing_memory.to_dict()
@@ -2332,6 +2343,15 @@ async def weft_revise(
     new_pinned: optional explicit pin override for the new version. Omit to
     inherit the predecessor's pin state.
 
+    new_topic: optional replacement topic tags. Omitted (None) inherits the
+    predecessor's topic; an explicit empty list clears the topic. Either way
+    the successor's embedding is composed from the topic actually stored
+    (``embed_text_for_memory(content, topic)`` — the write-path contract its
+    ``embed_composition_version`` stamp asserts). Because the provider call
+    must stay outside the write transaction, the inherited topic is snapshotted
+    before embedding; if a concurrent in-place topic change slips in between
+    the snapshot and the row lock, the write retries once with fresh tags.
+
     review_after: optional lifecycle date for the new version. Accepts ISO
     timestamp or relative durations like '30d', '2w', '3m'."""
     try:
@@ -2371,20 +2391,36 @@ async def weft_revise(
         elif clear_preference_metadata:
             revise_kwargs["preference_metadata"] = None
         app: AppContext = ctx.request_context.lifespan_context
-        embedding = await app.embedding.embed(
-            embed_text_for_memory(new_content, _coerce_list(new_topic))
-        )
-        async with acquire(app.pool):
-            new, old = await revise_memory(
-                app.pool, memory_id, new_content,
-                embedding=embedding, new_confidence=new_confidence,
-                new_topic=_coerce_list(new_topic), new_type=resolved_type,
-                **revise_kwargs,
+        from weft.revise import RevisionTopicChanged
+
+        explicit_topic = _coerce_list(new_topic)
+        for attempt in range(2):
+            embedded_topic = explicit_topic
+            if explicit_topic is None:
+                async with acquire(app.pool) as conn:
+                    embedded_topic = await conn.fetchval(
+                        "SELECT topic FROM memories WHERE id = $1 AND status = 'active'",
+                        memory_id,
+                    ) or []
+            embedding = await app.embedding.embed(
+                embed_text_for_memory(new_content, embedded_topic)
             )
-            await app.cache.set_memory(new)
-            await app.cache.invalidate_memory(old.id)
-            await app.cache.invalidate_stats()
-            return {"new": new.to_dict(), "superseded": old.to_dict()}
+            try:
+                new, old = await revise_memory(
+                    app.pool, memory_id, new_content,
+                    embedding=embedding, new_confidence=new_confidence,
+                    new_topic=explicit_topic, new_type=resolved_type,
+                    expected_topic=embedded_topic if explicit_topic is None else None,
+                    **revise_kwargs,
+                )
+                break
+            except RevisionTopicChanged:
+                if attempt:
+                    raise
+        await app.cache.set_memory(new)
+        await app.cache.invalidate_memory(old.id)
+        await app.cache.invalidate_stats()
+        return {"new": new.to_dict(), "superseded": old.to_dict()}
     except _INPUT_ERRORS as e:
         return _input_error_response("weft_revise", e)
     except _DB_ERRORS as e:
