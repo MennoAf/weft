@@ -57,6 +57,24 @@ LEGACY_ENV_KEY_LABEL = "legacy-env-key"
 _LEGACY_WARN_INTERVAL_SECONDS = 3600  # once per process per hour
 _legacy_last_warned_at: float | None = None
 
+# The RLS bypass sentinel backfilled by migration 36 — the canonical
+# value lives in ``weft/views/materializer.py`` (``_RLS_SYSTEM_SENTINEL``).
+# ``weft_tokens`` is service-role only (no RLS), so the credential helpers
+# must refuse to act under this identity themselves: a token owned by the
+# sentinel would authenticate a caller as system-wide, defeating the
+# per-user boundaries the rest of the schema enforces.
+SYSTEM_SENTINEL_USER_ID = "__system_global_zathras__"
+
+
+def is_usable_owner_identity(user_id: str | None) -> bool:
+    """True iff *user_id* names a real owner a credential may bind to.
+
+    Fail-closed for the Phase-2.5 L6 self-only gate: a missing (None /
+    empty) identity and the RLS system sentinel both return False, so
+    MCP callers are refused instead of acting under an unusable owner.
+    """
+    return bool(user_id) and user_id != SYSTEM_SENTINEL_USER_ID
+
 
 def _maybe_warn_legacy_env_key(row: TokenRow) -> None:
     """Emit a deprecation WARNING if *row* came from the legacy
@@ -230,7 +248,12 @@ async def lookup_token(
     return model
 
 
-async def revoke_token(pool: asyncpg.Pool, token_hash: str) -> bool:
+async def revoke_token(
+    pool: asyncpg.Pool,
+    token_hash: str,
+    *,
+    owner_user_id: str | None = None,
+) -> bool:
     """Revoke by token_hash. Idempotent: returns True the first time
     the row flips revoked_at, False on subsequent calls (already
     revoked) and on unknown hashes.
@@ -238,18 +261,46 @@ async def revoke_token(pool: asyncpg.Pool, token_hash: str) -> bool:
     The argument is the **hash**, not plaintext. CLI / MCP surfaces
     derive the hash from a label / partial match before calling here —
     we never want a revocation path that takes plaintext, because that
-    would re-introduce the leak vector L1 was designed to close."""
+    would re-introduce the leak vector L1 was designed to close.
+
+    ``owner_user_id`` — when set (the MCP self-only path), the UPDATE
+    carries ``AND user_id = $2`` so the ownership check and the
+    revoke flip happen in a single atomic statement. A caller can only
+    revoke a row it owns; a foreign-owned hash is indistinguishable
+    from unknown / already-revoked in the response (probe-resistance).
+    ``None`` keeps the unrestricted operator path — the local
+    ``weft tokens`` CLI is an admin surface and may revoke any hash.
+    """
     if not token_hash:
         return False
+    if owner_user_id is not None and not is_usable_owner_identity(owner_user_id):
+        # Defensive: a caller that slipped past the MCP gate can't
+        # launder a blank or sentinel owner into an unrestricted revoke.
+        logger.warning(
+            "revoke_token refused unusable owner_user_id=%r",
+            owner_user_id,
+        )
+        return False
 
-    result = await pool.execute(
-        """
-        UPDATE weft_tokens
-        SET revoked_at = now()
-        WHERE token_hash = $1 AND revoked_at IS NULL
-        """,
-        token_hash,
-    )
+    if owner_user_id is not None:
+        result = await pool.execute(
+            """
+            UPDATE weft_tokens
+            SET revoked_at = now()
+            WHERE token_hash = $1 AND user_id = $2 AND revoked_at IS NULL
+            """,
+            token_hash,
+            owner_user_id,
+        )
+    else:
+        result = await pool.execute(
+            """
+            UPDATE weft_tokens
+            SET revoked_at = now()
+            WHERE token_hash = $1 AND revoked_at IS NULL
+            """,
+            token_hash,
+        )
     # asyncpg returns "UPDATE <rowcount>" — parse the count.
     _, _, count_str = result.partition(" ")
     try:

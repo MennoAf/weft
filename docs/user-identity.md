@@ -76,6 +76,36 @@ The caller mode is a row-level fact. Read by `current_caller_mode` in
 `weft_quarantine_review` / `weft_token_*` (which reject agent-mode
 calls outright).
 
+### Supervisor self-only token administration (public review #12)
+
+The `weft_token_issue` / `weft_token_list` / `weft_token_revoke` MCP
+tools are supervisor-only **and self-only**: a supervisor caller acts on
+its own authenticated identity and its own token rows, nothing else.
+
+- **Issue / list** require the `user_id` argument to exactly match the
+  authenticated request identity. An installation ID cannot substitute for
+  a credential. For local stdio without a request identity, use the CLI.
+- **Revoke** carries the caller's identity into the `UPDATE ... WHERE
+  token_hash = $1 AND user_id = $2` statement, so the ownership check
+  and the revoke flip are one atomic operation. A foreign-owned hash is
+  indistinguishable from an unknown hash in the response — there is no
+  ownership oracle to probe.
+- **Fail closed.** If the caller's identity cannot be resolved to a real
+  `user_id` (missing/blank), or resolves to the `__system_global_zathras__`
+  RLS sentinel, all three tools refuse before touching any row. The
+  sentinel backfilled by migration 36 must never own a credential — a
+  token bound to it would authenticate as system-wide.
+- **Local CLI administration is preserved.** The `weft tokens`
+  issue/list/revoke CLI remains the unrestricted operator surface for
+  cross-user credential work (provisioning agent tokens, emergency
+  revocation); it talks to the credential store directly and is not
+  subject to the self-only gate.
+
+This restriction exists because `weft_tokens` is service-role only — it
+has no RLS policies — so the application layer is the only thing
+standing between a supervisor credential and every other user's
+credentials.
+
 ## The binding problem
 
 Without coordination, the same human ends up with two distinct user_ids —

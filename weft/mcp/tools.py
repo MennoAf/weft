@@ -6396,6 +6396,16 @@ async def weft_list_remove(
 # entire defense to zero. The Phase-2 caller-mode gate is enforced in the
 # tool body, not at the MCP boundary, matching ``weft_quarantine_review``.
 #
+# Public-review #12 hardening — the tools are also **self-only**: a
+# supervisor caller acts on its own authenticated identity and its own
+# token rows only. ``weft_tokens`` has no RLS (service-role table), so
+# without an application-layer restriction any supervisor credential
+# could mint, list, or revoke *another* user's credentials. Identity
+# resolution fails closed: a missing/blank identity and the RLS system
+# sentinel are both refused before any row is touched. Cross-user
+# credential administration stays a local operator task via the
+# unrestricted ``weft tokens`` CLI.
+#
 # Tokens are first-class auth credentials: each row binds a user_id to a
 # caller_mode at issuance time. Plaintext is returned ONCE on issue and then
 # only the SHA-256 hash is persisted. Revocation always takes the full hash —
@@ -6407,6 +6417,20 @@ async def weft_list_remove(
 _SUPERVISOR_ONLY_TOKEN_TOOLS_ERROR = (
     "weft_token_* tools are supervisor-only. Agent-mode callers cannot "
     "mint, list, or revoke credentials (Phase 2.5 / L6)."
+)
+
+_SUPERVISOR_SELF_ONLY_TOKEN_TOOLS_ERROR = (
+    "weft_token_* tools are self-only for supervisor callers: pass your own "
+    "user_id (the one your credential row authenticates as) and manage "
+    "tokens you own. Other users' credentials are administered via the "
+    "local `weft tokens` CLI (public review #12 hardening)."
+)
+
+_UNUSABLE_CALLER_IDENTITY_ERROR = (
+    "weft_token_* tools could not resolve the caller's identity to a real "
+    "user_id — refusing to proceed (fail closed). Authenticate with a "
+    "token row bound to a real user_id, or set the installation identity "
+    "locally via `weft identity set`."
 )
 
 
@@ -6422,6 +6446,43 @@ def _supervisor_gate(tool_name: str) -> dict | None:
             tool_name,
         )
         return {"error": _SUPERVISOR_ONLY_TOKEN_TOOLS_ERROR, "tool": tool_name}
+    return None
+
+
+def _token_caller_identity(tool_name: str) -> "str | dict":
+    """Resolve the caller's own user_id for the supervisor-only token tools.
+
+    Fail-closed (public review #12): returns an error dict when the
+    resolved identity is missing/blank or is the RLS system sentinel —
+    either would let a request act under a non-owner or system-wide
+    identity on a table with no RLS. Returns the identity string
+    otherwise. Callers must check the return type before use.
+    """
+    from weft.auth import current_user_id
+    from weft.credentials import is_usable_owner_identity
+
+    # Token administration requires a request identity, not the installation default.
+    caller_uid = current_user_id.get()
+    if not is_usable_owner_identity(caller_uid):
+        logger.warning("Missing or invalid request identity for %s", tool_name)
+        return {"error": _UNUSABLE_CALLER_IDENTITY_ERROR, "tool": tool_name}
+    return caller_uid
+
+
+def _self_only_gate(tool_name: str, requested_user_id: str) -> dict | None:
+    """Return an error dict if *requested_user_id* isn't the caller's own.
+
+    Require an exact match to the authenticated request identity.
+    """
+    caller_uid = _token_caller_identity(tool_name)
+    if isinstance(caller_uid, dict):
+        return caller_uid
+    if requested_user_id != caller_uid:
+        logger.warning("Refused cross-account request for %s", tool_name)
+        return {
+            "error": _SUPERVISOR_SELF_ONLY_TOKEN_TOOLS_ERROR,
+            "tool": tool_name,
+        }
     return None
 
 
@@ -6450,7 +6511,8 @@ async def weft_token_issue(
 ) -> dict:
     """Mint a bearer token bound to ``(user_id, caller_mode)``.
 
-    Supervisor-only. The plaintext token is returned **once** in the
+    Supervisor-only and self-only: ``user_id`` must be the caller's own
+    authenticated identity. The plaintext token is returned **once** in the
     ``token`` field — store it immediately (1Password, env var, secret
     manager) because there is no recovery path. Only the SHA-256
     ``token_hash`` is persisted; future revocation goes through that hash.
@@ -6458,7 +6520,10 @@ async def weft_token_issue(
     Parameters
     ----------
     user_id:
-        The user this credential authenticates as. Cannot be empty.
+        The user this credential authenticates as. Cannot be empty, and
+        must match the caller's own identity — minting for another user
+        is refused (public review #12; use the local ``weft tokens``
+        CLI for cross-user administration).
     caller_mode:
         ``'supervisor'`` (full trust, can downgrade to agent via header for
         testing) or ``'agent'`` (lower trust, agent floor — the header
@@ -6479,6 +6544,10 @@ async def weft_token_issue(
     blocked = _supervisor_gate("weft_token_issue")
     if blocked is not None:
         return blocked
+
+    self_only = _self_only_gate("weft_token_issue", user_id)
+    if self_only is not None:
+        return self_only
 
     try:
         from weft.credentials import issue_token
@@ -6515,7 +6584,11 @@ async def weft_token_list(
     user_id: str,
     include_revoked: bool = False,
 ) -> dict:
-    """List a user's tokens, newest first. Supervisor-only.
+    """List a user's tokens, newest first. Supervisor-only and self-only.
+
+    ``user_id`` must be the caller's own authenticated identity — listing
+    another user's credentials is refused (public review #12; the local
+    ``weft tokens`` CLI is the cross-user admin surface).
 
     Each row carries the ``token_hash`` (full 64-char SHA-256 — pass to
     ``weft_token_revoke``), caller_mode, label, created/last-used/expires
@@ -6528,6 +6601,10 @@ async def weft_token_list(
     blocked = _supervisor_gate("weft_token_list")
     if blocked is not None:
         return blocked
+
+    self_only = _self_only_gate("weft_token_list", user_id)
+    if self_only is not None:
+        return self_only
 
     try:
         from datetime import datetime, timezone
@@ -6571,6 +6648,13 @@ async def weft_token_revoke(
 ) -> dict:
     """Revoke a token by its full 64-char SHA-256 hash. Supervisor-only.
 
+    Restricted to tokens the caller owns: the revoke carries the caller's
+    identity into the UPDATE, so the ownership check and the flip are one
+    atomic statement (public review #12). A hash belonging to another user
+    is indistinguishable from an unknown hash in the response —
+    probe-resistant. Cross-user revocation stays a local operator task
+    via the ``weft tokens`` CLI.
+
     Mirrors the CLI: partial hashes are deliberately rejected — the
     ``weft_token_list`` response surfaces the full hash; revocation
     requires the full value to keep operator intent unambiguous and to
@@ -6583,6 +6667,10 @@ async def weft_token_revoke(
     blocked = _supervisor_gate("weft_token_revoke")
     if blocked is not None:
         return blocked
+
+    caller_uid = _token_caller_identity("weft_token_revoke")
+    if isinstance(caller_uid, dict):
+        return caller_uid
 
     if len(token_hash) != 64:
         return {
@@ -6597,13 +6685,16 @@ async def weft_token_revoke(
     try:
         from weft.credentials import revoke_token
         app: AppContext = ctx.request_context.lifespan_context
-        flipped = await revoke_token(app.pool, token_hash)
+        flipped = await revoke_token(
+            app.pool, token_hash, owner_user_id=caller_uid,
+        )
         return {
             "token_hash": token_hash,
             "revoked": flipped,
             "detail": (
                 "Token revoked." if flipped
-                else "No live token matched (unknown hash or already revoked)."
+                else "No live token matched (unknown hash, already revoked, "
+                     "or not owned by this caller)."
             ),
         }
     except _DB_ERRORS as e:

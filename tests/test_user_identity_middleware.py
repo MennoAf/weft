@@ -26,6 +26,7 @@ from weft.db.connection import _resolve_user_id
 from weft.mcp.server import UserIdentityMiddleware
 
 _SECRET = "test-supabase-jwt-secret-32chars!"
+_AUDIENCE = "authenticated"  # Supabase user-token default, enforced by weft.auth
 _DEFAULT_USER = "d445dd9f-8a8e-41a7-a46f-35327d978bb1"
 _LEGACY_API_KEY = "test-legacy-api-key-value"
 
@@ -58,7 +59,11 @@ class TestUserIdentityMiddleware:
 @pytest.fixture(autouse=True)
 def _jwt_secret_env():
     _reset_auth()
-    with patch.dict("os.environ", {"SUPABASE_JWT_SECRET": _SECRET}):
+    env = {
+        "SUPABASE_JWT_SECRET": _SECRET,
+        "SUPABASE_JWT_AUDIENCE": _AUDIENCE,
+    }
+    with patch.dict("os.environ", env):
         yield
     _reset_auth()
 
@@ -91,8 +96,14 @@ def _build_app(
     return app
 
 
-def _make_jwt(sub: str) -> str:
-    payload = {"sub": sub, "exp": int(time.time()) + 3600}
+def _make_jwt(sub: str, **extra_claims) -> str:
+    """Build a signed JWT for testing (default audience: ``authenticated``)."""
+    payload = {
+        "sub": sub,
+        "exp": int(time.time()) + 3600,
+        "aud": extra_claims.pop("aud", _AUDIENCE),
+        **extra_claims,
+    }
     return pyjwt.encode(payload, _SECRET, algorithm="HS256")
 
 
@@ -265,6 +276,20 @@ async def test_valid_jwt_resolves_when_no_token_row(pool):
 
     assert resp.status_code == 200
     assert resp.json() == {"user_id": "jwt-user-sub", "caller_mode": "supervisor"}
+
+
+@pytest.mark.asyncio
+async def test_wrong_audience_jwt_returns_401(pool):
+    """JWT whose audience belongs to another service on the same Supabase
+    project must not become an identity on the OAuth path (public #21)."""
+    jwt_token = _make_jwt("jwt-other-service-user", aud="other-service")
+
+    async with _async_client(_build_app(pool=pool, oauth_enabled=True)) as client:
+        resp = await client.get(
+            "/mcp", headers={"authorization": f"Bearer {jwt_token}"},
+        )
+
+    assert resp.status_code == 401
 
 
 @pytest.mark.asyncio

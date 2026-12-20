@@ -23,7 +23,10 @@ To inspect what's actually in effect: `weft config show` prints the resolved con
 | `WEFT_API_KEY` | Hosted-server bearer (legacy — auto-bootstraps a token row at startup; see [authentication](user-identity.md)) | unset |
 | `WEFT_DEFAULT_USER_ID` | UUID the legacy bootstrap row binds to. Required for the `weft_api_key` path and owner-scoped integrations such as Slack sync and the daily brief. The recall-canary scheduler discovers and audits owners independently. | unset |
 | `WEFT_OAUTH_ENABLED` | Enable Supabase JWT fallback when the bearer doesn't match a token row | `0` |
+| `SUPABASE_JWT_AUDIENCE` | Expected `aud` claim when verifying Supabase JWTs (JWKS and HS256 modes; see [user identity](user-identity.md)) | `authenticated` |
 | `WEFT_USER_ID` | Override the local user identity for this process | unset |
+
+When Supabase JWT verification is configured (`SUPABASE_JWKS_URL`, `SUPABASE_URL`, or `SUPABASE_JWT_SECRET`), Weft rejects tokens whose `aud` claim is missing or doesn't match `SUPABASE_JWT_AUDIENCE`. Supabase puts `aud: "authenticated"` on logged-in user access tokens (see the [JWT claims reference](https://supabase.com/docs/guides/auth/jwt-fields)), so the default accepts standard user tokens while tokens minted for other services on the same Supabase project are rejected. Override the variable only if your deployment mints tokens with a custom audience.
 
 ## Configurable keys
 

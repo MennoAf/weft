@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import jwt as pyjwt
 import pytest
 
+import weft.auth
 from weft.auth import (
     _reset_auth,
     current_user_id,
@@ -20,6 +22,9 @@ from weft.auth import (
 # Shared test secret
 _SECRET = "test-supabase-jwt-secret-32chars!"
 
+# Audience enforced by weft.auth (Supabase user-token default).
+_AUDIENCE = "authenticated"
+
 
 def _make_jwt(
     sub: str | None = "test-user-uuid",
@@ -28,8 +33,12 @@ def _make_jwt(
     algorithm: str = "HS256",
     **extra_claims,
 ) -> str:
-    """Build a signed JWT for testing."""
-    payload: dict = {}
+    """Build a signed JWT for testing.
+
+    Carries ``aud: "authenticated"`` by default — pass ``aud=...`` in
+    extra_claims to override.
+    """
+    payload: dict = {"aud": _AUDIENCE}
     if sub is not None:
         payload["sub"] = sub
     if exp is not None:
@@ -44,7 +53,11 @@ def _make_jwt(
 def _set_jwt_secret():
     """Ensure SUPABASE_JWT_SECRET is set for all tests (legacy HS256 mode)."""
     _reset_auth()  # clear cached auth mode from prior tests
-    with patch.dict("os.environ", {"SUPABASE_JWT_SECRET": _SECRET}):
+    env = {
+        "SUPABASE_JWT_SECRET": _SECRET,
+        "SUPABASE_JWT_AUDIENCE": _AUDIENCE,
+    }
+    with patch.dict("os.environ", env):
         yield
     _reset_auth()  # clean up for next test module
 
@@ -95,8 +108,115 @@ class TestExtractUserId:
             assert extract_user_id(token) is None
 
     def test_extra_claims_ignored(self):
-        token = _make_jwt(sub="user-xyz", role="authenticated", aud="weft")
+        token = _make_jwt(
+            sub="user-xyz", role="authenticated", email="user@example.com",
+        )
         assert extract_user_id(token) == "user-xyz"
+
+
+class TestJwtAudience:
+    """Audience enforcement (public #21): both verification paths reject
+    tokens whose ``aud`` is missing or belongs to another service on the
+    same Supabase project."""
+
+    def test_documented_audience_accepted(self):
+        token = _make_jwt(sub="user-aud-ok", aud="authenticated")
+        assert extract_user_id(token) == "user-aud-ok"
+
+    def test_wrong_audience_rejected(self):
+        token = _make_jwt(sub="user-aud-bad", aud="other-service")
+        assert extract_user_id(token) is None
+
+    def test_missing_audience_rejected(self):
+        payload = {
+            "sub": "user-no-aud",
+            "exp": int(time.time()) + 3600,
+        }
+        token = pyjwt.encode(payload, _SECRET, algorithm="HS256")
+        assert extract_user_id(token) is None
+
+    def test_audience_override_env_var(self):
+        """SUPABASE_JWT_AUDIENCE pins the expected audience — tokens for the
+        configured audience are accepted, the default-audience token is not."""
+        _reset_auth()
+        env = {
+            "SUPABASE_JWT_SECRET": _SECRET,
+            "SUPABASE_JWT_AUDIENCE": "weft-custom",
+        }
+        with patch.dict("os.environ", env):
+            accepted = _make_jwt(sub="user-custom-aud", aud="weft-custom")
+            assert extract_user_id(accepted) == "user-custom-aud"
+
+            rejected = _make_jwt(sub="user-default-aud", aud="authenticated")
+            assert extract_user_id(rejected) is None
+
+
+class _StubJWKClient:
+    """Stand-in for PyJWKClient — serves a locally generated key, no network."""
+
+    def __init__(self, public_key):
+        self._public_key = public_key
+
+    def get_signing_key_from_jwt(self, token):
+        return SimpleNamespace(key=self._public_key)
+
+
+class TestJwtAudienceJwks:
+    """Audience enforcement on the JWKS (asymmetric) path — same rules as
+    the legacy HS256 path (public #21)."""
+
+    @pytest.fixture(autouse=True)
+    def _jwks_mode(self, monkeypatch):
+        from cryptography.hazmat.primitives.asymmetric import rsa
+
+        private_key = rsa.generate_private_key(
+            public_exponent=65537, key_size=2048,
+        )
+        public_key = private_key.public_key()
+        self._rs256_signing_key = private_key
+        _reset_auth()
+        # JWKS option wins over the module fixture's SUPABASE_JWT_SECRET;
+        # _init_auth resolves the audience exactly as in production.
+        monkeypatch.setenv(
+            "SUPABASE_JWKS_URL", "https://supabase.example/jwks.json",
+        )
+        weft.auth._init_auth()
+        assert weft.auth._auth_mode == "jwks"
+        monkeypatch.setattr(weft.auth, "_jwk_client", _StubJWKClient(public_key))
+        yield
+        _reset_auth()
+
+    def test_documented_audience_accepted(self):
+        token = pyjwt.encode(
+            {
+                "sub": "jwks-user-ok",
+                "exp": int(time.time()) + 3600,
+                "aud": _AUDIENCE,
+            },
+            self._rs256_signing_key,
+            algorithm="RS256",
+        )
+        assert extract_user_id(token) == "jwks-user-ok"
+
+    def test_wrong_audience_rejected(self):
+        token = pyjwt.encode(
+            {
+                "sub": "jwks-user-bad",
+                "exp": int(time.time()) + 3600,
+                "aud": "other-service",
+            },
+            self._rs256_signing_key,
+            algorithm="RS256",
+        )
+        assert extract_user_id(token) is None
+
+    def test_missing_audience_rejected(self):
+        token = pyjwt.encode(
+            {"sub": "jwks-user-no-aud", "exp": int(time.time()) + 3600},
+            self._rs256_signing_key,
+            algorithm="RS256",
+        )
+        assert extract_user_id(token) is None
 
 
 # --- extract_user_id_from_header ---
