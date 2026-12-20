@@ -51,12 +51,28 @@ Tier = Literal["belief", "turns", "both", "auto"]
 # Lowercased regexes — case folding happens before match. Each pattern
 # captures a temporal-reasoning marker that belief-tier extraction tends
 # to lose. Order doesn't matter; first hit returns.
+#
+# Precision-first (public issue #14): a bare preposition
+# (before/after/between/since/until) appears in ordinary queries —
+# "what should I do after deploying", "anything since the migration",
+# "what changed between v1 and v2" — where the user wants curated belief
+# facts, not the raw dialogue trace. Turn markers therefore pair the
+# preposition with a temporal-intent phrase ("what happened since") or
+# require a two-anchor construction ("after X but before Y"); a bare
+# preposition alone routes to belief.
 _TURN_TIER_MARKERS: tuple[re.Pattern, ...] = (
     re.compile(r"\bhow many times\b"),
     re.compile(r"\bhow many (?:days|weeks|months|hours|minutes|years)\b"),
     re.compile(r"\bhow long (?:since|ago|before|after|between)\b"),
     re.compile(r"\bwhen (?:did|was)\b"),
-    re.compile(r"\b(?:before|after|between|since|until)\b"),
+    re.compile(
+        r"\bwhat (?:happened|occurred) (?:before|after|between|since|until)\b"
+    ),
+    re.compile(
+        r"\b(?:before|after|between|since|until)"
+        r"\s+\S+(?:\s+\S+){0,12}?"
+        r"\s+(?:but|and)\s+(?:before|after|between|since|until)\b"
+    ),
     re.compile(r"\blast (?:time|week|month|year|tuesday|wednesday|thursday|friday|saturday|sunday|monday)\b"),
     re.compile(r"\b(?:earlier|later) (?:than|that)\b"),
     re.compile(r"\bwhat (?:day|date|time)\b"),

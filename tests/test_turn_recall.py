@@ -228,6 +228,44 @@ class TestRouteQueryToTier:
         ]:
             assert route_query_to_tier(q) == "turns", f"failed for: {q}"
 
+    def test_bare_prepositions_do_not_route_to_turns(self):
+        # Public issue #14: bare temporal prepositions appear in ordinary
+        # queries where the user wants curated belief facts; routing them
+        # to raw turns bypasses the belief tier entirely. Markers require
+        # a temporal-intent pair instead.
+        for q in [
+            "what should I do after deploying",
+            "anything since the migration",
+            "what changed between v1 and v2",
+        ]:
+            assert route_query_to_tier(q) == "belief", f"failed for: {q}"
+
+    def test_temporal_intent_pairs_still_route_to_turns(self):
+        # The preposition routes when paired with temporal intent —
+        # including the pre-existing "what happened before X" contract.
+        assert route_query_to_tier("what happened before the demo") == "turns"
+        assert (
+            route_query_to_tier("what happened since the migration shipped")
+            == "turns"
+        )
+
+    def test_two_anchor_constructions_still_route_to_turns(self):
+        # Multi-anchor chronology ("after X but before Y") keeps routing
+        # to turns so the per-anchor planner can split it; a lone
+        # preposition does not.
+        assert (
+            route_query_to_tier(
+                "what happened after the kickoff but before the demo"
+            )
+            == "turns"
+        )
+        assert (
+            route_query_to_tier(
+                "since the outage and before the fix, what shipped"
+            )
+            == "turns"
+        )
+
     def test_semantic_queries_route_to_belief(self):
         for q in [
             "describe the project architecture",
