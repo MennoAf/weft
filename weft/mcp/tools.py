@@ -1951,7 +1951,11 @@ async def weft_recall(
                     logger.debug("entity_enrichment failed for %s: %s", r.memory.id, e, exc_info=True)
                 enriched.append(d)
 
-            # Count total matches above threshold (semantic/hybrid only)
+            # Count total matches above threshold (semantic/hybrid only).
+            # Same scope as the search above: face mode counts under the
+            # facet-boost scope (no hard wall) so total_matches covers the
+            # cross-project beliefs that the results can contain; catalog
+            # modes keep the hard project wall. (weft issue #16)
             total_matches = None
             if mode in ("semantic", "hybrid") and embedding is not None:
                 total_matches = await count_by_vector(
@@ -1961,10 +1965,12 @@ async def weft_recall(
                     status=memory_status,
                     memory_type=memory_type,
                     topic=topic,
-                    project_id=resolved_structured_project,
+                    project_id=_search_project_id,
                     agent_id=agent_id,
+                    user_id=user_id,
                     sources=sources,
                     include_agent_provenance=agent_provenance_ok,
+                    facet_boost_project_id=facet_boost_project_id,
                 )
 
             response: dict = {"query": query, "mode": mode, "count": len(results), "results": enriched}
