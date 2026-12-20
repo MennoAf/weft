@@ -111,6 +111,35 @@ class TestDetectReaskedQueriesBasic:
         result = detect_reasked_queries(rows)
         assert len(result) == 0
 
+    def test_older_expired_query_does_not_hide_eligible_repeat(self, base_time):
+        """An expired prior query must not stop checking newer eligible queries."""
+        rows = [
+            QueryRow(
+                query_id="q0",
+                query_text="how do I configure the database",
+                created_at=base_time,
+                tool_name="recall",
+            ),
+            QueryRow(
+                query_id="q5",
+                query_text="what is the deployment status",
+                created_at=base_time + timedelta(minutes=5),
+                tool_name="recall",
+            ),
+            QueryRow(
+                query_id="q31",
+                query_text="what is the deployment status",
+                created_at=base_time + timedelta(minutes=31),
+                tool_name="recall",
+            ),
+        ]
+
+        result = detect_reasked_queries(rows)
+
+        assert [(original.query_id, reask.query_id) for original, reask in result] == [
+            ("q5", "q31")
+        ]
+
     def test_multiple_duplicates_detected(self, base_time):
         """Multiple re-ask pairs should all be detected."""
         rows = [
