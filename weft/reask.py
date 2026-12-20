@@ -110,8 +110,9 @@ def detect_reasked_queries(
 
             # Time window check.
             if current.created_at - prior.created_at > timedelta(minutes=time_window_minutes):
-                # This prior is too old; all earlier ones are older, so break.
-                break
+                # Earlier entries in this loop may be too old while later ones
+                # are still within the window, so skip only this prior query.
+                continue
 
             # Turn window check (if max_turn_delta is set).
             if max_turn_delta is not None:
