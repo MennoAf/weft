@@ -214,7 +214,9 @@ Run the consolidation pipeline: propose stale-memory review candidates, merge du
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
-| `dry_run` | `bool` | `false` | Preview all consolidation changes; decay candidates are non-mutating in both modes |
+| `dry_run` | `bool` | `false` | Preview the next run without advancing the duplicate or contradiction scans. Decay remains review-only in both modes. |
+
+Each run reviews all eligible memories for decay in pages. Duplicate and contradiction checks start from up to 1,000 and 500 memories per run, respectively. Subsequent live runs resume where each scan left off. A memory can match a neighbor outside the current page, but the nearest-neighbor search does not compare every possible pair.
 
 ### `weft_extract`
 

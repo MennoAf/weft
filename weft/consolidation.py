@@ -29,10 +29,13 @@ from weft.models import (
     RelationType,
 )
 from weft.revise import revise_memory
+from weft.schema import SYSTEM_GLOBAL_USER_ID
 from weft.store import (
+    _row_to_memory,
     add_relationship,
-    list_memories,
+    get_metadata,
     search_by_vector,
+    set_metadata,
     update_memory,
 )
 
@@ -180,6 +183,18 @@ async def run_decay(
 ) -> list[str]:
     """Preview memories whose decay scores reach the configured floor.
 
+    The review sweeps the entire eligible population in one call, walking
+    (created_at ASC, id ASC) in page-size chunks of ``_DECAY_SCAN_WINDOW``
+    rows so working memory stays bounded. The sweep is bounded by a fixed
+    high watermark on ``created_at`` captured at call start: rows written
+    while the sweep runs are left to the next call instead of making the
+    keyset walk chase its own tail, and because ``created_at`` is immutable,
+    concurrent revises or archives — which bump ``updated_at`` — cannot move
+    rows across the page frontier mid-sweep. Candidates among the oldest
+    rows are reported in the same pass as recent ones instead of being
+    permanently shadowed by the newest slice. Decay never loads embeddings
+    and persists no scan position, so the sweep costs reads only.
+
     Automatic decay is review-only: qualifying IDs are reported but status is
     unchanged unless an operator-controlled caller explicitly passes
     ``apply=True``. ``dry_run=True`` always suppresses mutation and cannot be
@@ -191,53 +206,332 @@ async def run_decay(
     now = now or datetime.now(timezone.utc)
     archived: list[str] = []
 
-    memories = await list_memories(pool, status=MemoryStatus.active, limit=1000)
-
-    for mem in memories:
-        if mem.type in IMMORTAL_TYPES or mem.pinned:
-            continue
-        score = compute_decay_score(mem, now=now, config=cfg)
-        if score <= cfg.floor_score and mem.confidence < cfg.min_confidence:
-            if apply and not dry_run:
-                await update_memory(pool, mem.id, status=MemoryStatus.decayed)
-                logger.info("Operator-applied decay to memory %s (score=%.3f)", mem.id, score)
-            else:
-                logger.debug("Decay review candidate %s (score=%.3f)", mem.id, score)
-            archived.append(mem.id)
+    sweep_high = datetime.now(timezone.utc)
+    cursor: _ScanCursor | None = None
+    while True:
+        rows = await _fetch_scan_rows(
+            pool, cursor=cursor, limit=_DECAY_SCAN_WINDOW,
+            high_bound=sweep_high,
+        )
+        memories, _ = _scan_rows_to_memories(rows)
+        for mem in memories:
+            if mem.type in IMMORTAL_TYPES or mem.pinned:
+                continue
+            score = compute_decay_score(mem, now=now, config=cfg)
+            if score <= cfg.floor_score and mem.confidence < cfg.min_confidence:
+                if apply and not dry_run:
+                    await update_memory(pool, mem.id, status=MemoryStatus.decayed)
+                    logger.info("Operator-applied decay to memory %s (score=%.3f)", mem.id, score)
+                else:
+                    logger.debug("Decay review candidate %s (score=%.3f)", mem.id, score)
+                archived.append(mem.id)
+        if len(rows) < _DECAY_SCAN_WINDOW:
+            break
+        frontier = rows[-1]
+        cursor = _ScanCursor(frontier["created_at"], frontier["id"], sweep_high)
 
     return archived
 
 
-# --- Near-Duplicate Detection ---
+# --- Rotating scan windows (MennoAf/weft #10) ---
+
+# Decay sweeps the whole eligible population in one call (review-only
+# reads, no embeddings); ``_DECAY_SCAN_WINDOW`` is its page size, bounding
+# working memory per chunk. The pair scans keep bounded per-call anchor
+# windows that rotate via a persisted keyset cursor: each call's working
+# set (rows in memory, embeddings fetched, anchor vector searches) stays
+# exactly as bounded as the old fixed slices, successive calls cover
+# successive aging slices so every eligible row eventually takes its turn
+# as a scan anchor, and each anchor's similarity search evaluates its
+# nearest neighbors across the whole active corpus (no Python all-pairs).
+#
+# Cursor discipline shared by both pair scans:
+# * The keyset is (created_at ASC, id ASC). ``created_at`` is immutable, so
+#   concurrent revises and archives — which bump ``updated_at`` — cannot
+#   move rows across the frontier and skip or repeat them mid-sweep.
+# * Every sweep carries a fixed ``sweep_high`` watermark on ``created_at``,
+#   captured when the sweep opens. Steady new writes land above the
+#   watermark and wait for the next sweep, so each sweep is stable and
+#   finite.
+# * The cursor is advanced only after a non-dry-run pass completes
+#   successfully. ``dry_run=True`` previews the next live window — the very
+#   window a non-dry-run pass would process next — and persists nothing, so
+#   repeated reviews neither write progress nor disturb apply's position.
+# * Scheduled runs without an owner identity never write: the window
+#   completes read-only, the refusal is reported, and only the scan position
+#   advances so the sweep does not stall before its later pages.
+# * Cursor keys are namespaced by the effective owner identity. The
+#   ``weft_metadata`` table is service-visible by policy (migration 23),
+#   so per-owner sweep positions are isolated by the key name, not by RLS.
+_DECAY_SCAN_WINDOW = 1000
+_DEDUP_SCAN_WINDOW = 1000
+_CONTRADICTION_SCAN_WINDOW = 500
+
+# One metadata key per pass per owner so concurrent passes never
+# read-modify-write the same JSON document.
+_SCAN_CURSOR_PREFIX = "consolidation_scan_cursor"
+
+# Cursor namespace for passes with no authenticated owner (scheduled
+# background runs). Safe for a metadata key per _validate_user_id.
+_SCAN_SCOPE_UNSPECIFIED = "__scheduled__"
+
+# Columns needed to rebuild Memory objects via store._row_to_memory. The
+# embedding column is appended only for the pair scans, so decay never
+# loads vectors into working memory.
+_MEMORY_SCAN_COLUMNS = (
+    "id, type, topic, content, source, confidence, token_count,"
+    " created_at, updated_at, accessed_at, access_count, project_id,"
+    " agent_id, workspace_id, status, pinned, usefulness_score,"
+    " usefulness_count, last_boosted_at, review_after, write_provenance,"
+    " review_status, project_facets, preference_metadata"
+)
 
 
-async def _batch_fetch_embeddings(
+@dataclass(frozen=True)
+class _ScanCursor:
+    """Keyset position of one consolidation scan sweep.
+
+    The sweep has already examined every eligible row with
+    ``created_at <= sweep_high`` that sorts at or before
+    ``(after_created_at, after_id)`` in (created_at ASC, id ASC) order.
+    ``sweep_high`` is the watermark the sweep was opened with; rows created
+    after it belong to a later sweep, which keeps each sweep finite even
+    under steady new writes.
+    """
+
+    after_created_at: datetime
+    after_id: str
+    sweep_high: datetime
+
+    def to_metadata(self) -> dict:
+        return {
+            "after_created_at": self.after_created_at.isoformat(),
+            "after_id": self.after_id,
+            "sweep_high": self.sweep_high.isoformat(),
+        }
+
+    @classmethod
+    def from_metadata(cls, meta: dict) -> _ScanCursor | None:
+        try:
+            after = datetime.fromisoformat(meta["after_created_at"])
+            after_id = str(meta["after_id"])
+            sweep_high = datetime.fromisoformat(meta["sweep_high"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if after.tzinfo is None:
+            after = after.replace(tzinfo=timezone.utc)
+        if sweep_high.tzinfo is None:
+            sweep_high = sweep_high.replace(tzinfo=timezone.utc)
+        if after > sweep_high:
+            return None  # position outside its own sweep: restart
+        return cls(
+            after_created_at=after, after_id=after_id, sweep_high=sweep_high,
+        )
+
+
+async def _load_scan_cursor(
+    pool: asyncpg.Pool, cursor_key: str,
+) -> _ScanCursor | None:
+    """Read a pass's scan cursor; None means open a fresh sweep."""
+    meta = await get_metadata(pool, cursor_key)
+    if not meta:
+        return None
+    return _ScanCursor.from_metadata(meta)
+
+
+async def _save_scan_cursor(
+    pool: asyncpg.Pool, cursor_key: str, cursor: _ScanCursor | None,
+) -> None:
+    """Persist a pass's sweep position (best-effort).
+
+    Called only after a non-dry-run pass has completed successfully: preview
+    runs and failed passes never advance, so a crash leaves the previous
+    position intact and the window is simply re-examined. Re-examining is
+    safe — archived rows drop out of the scan and the contradiction
+    relationship write is ON CONFLICT DO NOTHING.
+
+    Under an authenticated caller the write lands inside the pass's own
+    transaction (``find_duplicates``/``find_contradictions`` wrap the pass in
+    ``acquire()``), so the position commits atomically with the pass's
+    mutations. A failed write must not fail an otherwise successful pass —
+    the next run re-examines the same window.
+    """
+    try:
+        await set_metadata(
+            pool,
+            cursor_key,
+            cursor.to_metadata() if cursor is not None else {},
+        )
+    except Exception as exc:
+        logger.warning(
+            "Consolidation scan cursor write failed (%s): %s", cursor_key, exc,
+        )
+
+
+async def _fetch_scan_rows(
     pool: asyncpg.Pool,
     *,
-    status: MemoryStatus = MemoryStatus.active,
-) -> dict[str, list[float]]:
-    """Batch-fetch all embeddings for memories with a given status.
+    cursor: _ScanCursor | None,
+    limit: int,
+    high_bound: datetime,
+    user_id: str | None = None,
+    with_embeddings: bool = False,
+) -> list[asyncpg.Record]:
+    """Fetch one keyset page of scan-eligible rows.
 
-    Returns a dict mapping memory ID to its embedding vector.
-    Single query instead of N per-memory fetches.
+    Rows are active, non-quarantined, created at or before ``high_bound``
+    (the sweep's fixed watermark), ordered (created_at ASC, id ASC), and —
+    when ``cursor`` is set — strictly after that keyset position. Scope
+    mirrors ``store.list_memories`` defaults: when ``user_id`` is set,
+    owner-scoped rows plus system-global rows plus rows in the caller's
+    workspaces.
     """
-    uid = current_user_id.get(None)
-    db = get_db(pool)
-    if uid is not None:
-        rows = await db.fetch(
-            "SELECT id, embedding FROM memories"
-            " WHERE status = $1 AND embedding IS NOT NULL"
-            " AND (user_id = $2 OR user_id = '__system_global_zathras__')",
-            status.value,
-            uid,
+    conditions = ["status = $1", "review_status = 'active'"]
+    params: list = [MemoryStatus.active.value]
+    idx = 2
+    conditions.append(f"created_at <= ${idx}")
+    params.append(high_bound)
+    idx += 1
+    if cursor is not None:
+        conditions.append(f"(created_at, id) > (${idx}, ${idx + 1})")
+        params.extend([cursor.after_created_at, cursor.after_id])
+        idx += 2
+    if user_id is not None:
+        conditions.append(
+            f"(user_id = ${idx} OR user_id = ${idx + 1} OR ("
+            "workspace_id IS NOT NULL AND EXISTS ("
+            "SELECT 1 FROM workspace_members wm "
+            "WHERE wm.workspace_id = memories.workspace_id "
+            f"AND wm.member_identity->>'user_id' = ${idx})))"
+        )
+        params.extend([user_id, SYSTEM_GLOBAL_USER_ID])
+        idx += 2
+    columns = _MEMORY_SCAN_COLUMNS
+    if with_embeddings:
+        columns += ", embedding"
+    query = (
+        f"SELECT {columns} FROM memories"
+        f" WHERE {' AND '.join(conditions)}"
+        " ORDER BY created_at ASC, id ASC"
+        f" LIMIT ${idx}"
+    )
+    params.append(limit)
+    return await get_db(pool).fetch(query, *params)
+
+
+def _scan_rows_to_memories(
+    rows: list[asyncpg.Record], with_embeddings: bool = False,
+) -> tuple[list[Memory], dict[str, list[float]]]:
+    """Convert a scan page to (memories newest-first, id->embedding map)."""
+    memories = [_row_to_memory(row) for row in rows]
+    memories.reverse()  # newest-first within the window (previous behavior)
+    embeddings: dict[str, list[float]] = {}
+    if with_embeddings:
+        embeddings = {
+            row["id"]: row["embedding"]
+            for row in rows
+            if row["embedding"] is not None
+        }
+    return memories, embeddings
+
+
+def _scan_scope_id(user_id: str | None) -> str:
+    """Resolve the cursor-key namespace for a pass's effective owner."""
+    return user_id if user_id else _SCAN_SCOPE_UNSPECIFIED
+
+
+def _scan_cursor_key(pass_name: str, scope_id: str) -> str:
+    """Owner-namespaced metadata key for one pass's scan cursor.
+
+    ``weft_metadata`` is service-visible (migration 23 gives it a permissive
+    policy), so per-owner sweep positions are isolated by embedding the
+    owner identity in the key rather than by row-level security: two owners'
+    sweeps never share — or overwrite — each other's position.
+    """
+    return f"{_SCAN_CURSOR_PREFIX}.{pass_name}.{scope_id}"
+
+
+async def _peek_scan_page(
+    pool: asyncpg.Pool,
+    *,
+    pass_name: str,
+    window: int,
+    user_id: str | None = None,
+    with_embeddings: bool = False,
+) -> tuple[list[Memory], dict[str, list[float]], _ScanCursor | None, str]:
+    """Preview the next live scan window for one consolidation pass.
+
+    Pure read: nothing is persisted and no sweep position moves, so a
+    dry-run review sees exactly the window a non-dry-run pass would process
+    next and can be repeated freely.
+
+    The window walks up to ``window`` eligible rows via keyset pagination
+    over (created_at ASC, id ASC), continuing from the pass's persisted
+    owner-scoped cursor and staying inside that sweep's fixed ``created_at``
+    watermark — new writes during a sweep stay above the watermark and wait
+    for the next sweep. When the preview exhausts a sweep (short page, or an
+    empty page past the stored position), the next live window is the first
+    window of a fresh sweep: the returned cursor describes that state — a
+    full page yields the new sweep's frontier position, a short page yields
+    ``None`` (the fresh sweep is already complete).
+
+    Rows are returned newest-first within the window, preserving the
+    processing order of the previous fixed slices.
+
+    Returns ``(memories, embeddings, next_cursor, cursor_key)``. After a
+    non-dry-run pass completes successfully, persist ``next_cursor`` under
+    ``cursor_key`` via :func:`_advance_scan_cursor`.
+
+    Pair coverage does not depend on window placement: the pair scans feed
+    each anchor into ``search_by_vector``, which evaluates that anchor's
+    nearest neighbors across the whole active corpus, so a pair is checked
+    whenever either member anchors and the other falls inside that anchor's
+    nearest-neighbor results.
+    """
+    scope_id = _scan_scope_id(user_id)
+    cursor_key = _scan_cursor_key(pass_name, scope_id)
+    cursor = await _load_scan_cursor(pool, cursor_key)
+    sweep_high = (
+        cursor.sweep_high if cursor is not None else datetime.now(timezone.utc)
+    )
+    rows = await _fetch_scan_rows(
+        pool, cursor=cursor, limit=window, high_bound=sweep_high,
+        user_id=user_id, with_embeddings=with_embeddings,
+    )
+    if cursor is not None and not rows:
+        # The stored position is past this sweep's watermark: the sweep is
+        # complete and the next live window opens a fresh sweep.
+        sweep_high = datetime.now(timezone.utc)
+        rows = await _fetch_scan_rows(
+            pool, cursor=None, limit=window, high_bound=sweep_high,
+            user_id=user_id, with_embeddings=with_embeddings,
+        )
+
+    if len(rows) == window:
+        frontier = rows[-1]
+        next_cursor = _ScanCursor(
+            after_created_at=frontier["created_at"],
+            after_id=frontier["id"],
+            sweep_high=sweep_high,
         )
     else:
-        rows = await db.fetch(
-            "SELECT id, embedding FROM memories"
-            " WHERE status = $1 AND embedding IS NOT NULL",
-            status.value,
-        )
-    return {row["id"]: row["embedding"] for row in rows}
+        # Short page: this window consumed the sweep's remaining rows.
+        next_cursor = None
+
+    memories, embeddings = _scan_rows_to_memories(
+        rows, with_embeddings=with_embeddings,
+    )
+    return memories, embeddings, next_cursor, cursor_key
+
+
+async def _advance_scan_cursor(
+    pool: asyncpg.Pool, cursor_key: str, next_cursor: _ScanCursor | None,
+) -> None:
+    """Record a completed pass's sweep position (reset when the sweep ended)."""
+    await _save_scan_cursor(pool, cursor_key, next_cursor)
+
+
+# --- Near-Duplicate Detection ---
 
 
 async def _find_duplicates(
@@ -252,17 +546,40 @@ async def _find_duplicates(
     confidence (or more recent), archive the other, and create a
     supersedes relationship.
 
+    Anchors come from a rotating window of up to ``_DEDUP_SCAN_WINDOW`` rows
+    per call (owner-scoped keyset cursor persisted in weft_metadata), so
+    duplicate pairs among older rows surface as successive non-dry-run calls
+    rotate the window. Each anchor's similarity search then evaluates its
+    nearest neighbors (top-10) across the whole active corpus: a pair is
+    checked whenever either member anchors and the other falls inside that
+    anchor's nearest-neighbor results at or above the threshold. Anchor
+    coverage is whole-corpus across successive calls, but pair recall is
+    bounded by the nearest-neighbor limit — the scan does not guarantee
+    that every qualifying pair is found.
+
+    ``dry_run=True`` previews the next live window and persists no sweep
+    progress; a non-dry-run pass advances the window cursor only after it
+    completes successfully. Without an effective owner GUC (scheduled runs
+    on a raw pool), every merge is refused: the bounded window still
+    completes read-only, the refusal is reported
+    (:class:`_ConsolidationIdentityError`), and only the scheduled scope's
+    scan position advances so the sweep reaches its later pages instead of
+    stalling on a window it cannot write.
+
     Returns list of (kept_id, archived_id) tuples.
     """
     merged: list[tuple[str, str]] = []
     seen_archived: set[str] = set()
+    # Set when a write is refused for missing identity: the rest of the
+    # bounded window completes read-only instead of failing the pass here.
+    identity_refusal: str | None = None
     uid = current_user_id.get(None)
     scope = {"user_id": uid} if uid is not None else {}
 
-    memories = await list_memories(
-        pool, status=MemoryStatus.active, limit=1000, **scope,
+    memories, embedding_map, next_cursor, cursor_key = await _peek_scan_page(
+        pool, pass_name="duplicates", window=_DEDUP_SCAN_WINDOW,
+        user_id=uid, with_embeddings=True,
     )
-    embedding_map = await _batch_fetch_embeddings(pool, status=MemoryStatus.active)
 
     for mem in memories:
         if mem.id in seen_archived:
@@ -299,8 +616,17 @@ async def _find_duplicates(
                 else:
                     keep, archive = other, mem
 
-                if not dry_run:
-                    await _require_relationship_identity(pool, "duplicate")
+                if not dry_run and identity_refusal is None:
+                    try:
+                        await _require_relationship_identity(pool, "duplicate")
+                    except _ConsolidationIdentityError as exc:
+                        # Scheduled/unauthenticated context: relationship and
+                        # archive writes are refused (logged here). The rest
+                        # of this bounded window still completes read-only
+                        # instead of failing the pass and stalling the sweep
+                        # before its later pages.
+                        identity_refusal = str(exc)
+                if not dry_run and identity_refusal is None:
                     uid = current_user_id.get(None)
                     async with acquire(pool) as conn:
                         async with conn.transaction():
@@ -337,6 +663,21 @@ async def _find_duplicates(
                     keep.id, archive.id, result.similarity,
                 )
 
+    if not dry_run:
+        if identity_refusal is not None:
+            # The bounded window completed read-only after the refused
+            # write. Reporting is preserved — the warning was logged at the
+            # first refused write and the refusal below keeps consolidate()'s
+            # "skipped" report — and only this scope's scan position
+            # advances, so the scheduled sweep still reaches its later
+            # pages. No writes, no authority change.
+            await _advance_scan_cursor(pool, cursor_key, next_cursor)
+            raise _ConsolidationIdentityError(identity_refusal)
+        # The pass completed successfully: record its sweep position. Under
+        # an authenticated caller this joins the pass's own transaction, so
+        # position and mutations commit (or roll back) together.
+        await _advance_scan_cursor(pool, cursor_key, next_cursor)
+
     return merged
 
 
@@ -366,17 +707,40 @@ async def _find_contradictions(
     Looks for memory pairs with moderate-to-high similarity (likely same topic)
     but potentially conflicting content (detected via heuristics).
 
+    Anchors come from a rotating window of up to
+    ``_CONTRADICTION_SCAN_WINDOW`` rows per call (owner-scoped keyset cursor
+    persisted in weft_metadata), so contradicting pairs among older rows
+    surface as successive non-dry-run calls rotate the window. Each anchor's
+    similarity search then evaluates its nearest neighbors (top-20) across
+    the whole active corpus: a pair is checked whenever either member anchors
+    and the other falls inside that anchor's nearest-neighbor results at or
+    above ``sim_min``. Anchor coverage is whole-corpus across successive
+    calls, but pair recall is bounded by the nearest-neighbor limit — the
+    scan does not guarantee that every contradicting pair is found.
+
+    ``dry_run=True`` previews the next live window without writing
+    relationships or sweep progress; a non-dry-run pass advances the window
+    cursor only after it completes successfully. Without an effective owner
+    GUC (scheduled runs on a raw pool), every relationship write is refused:
+    the bounded window still completes read-only, the refusal is reported
+    (:class:`_ConsolidationIdentityError`), and only the scheduled scope's
+    scan position advances so the sweep reaches its later pages instead of
+    stalling on a window it cannot write.
+
     Returns list of (memory_a_id, memory_b_id) tuples.
     """
     flagged: list[tuple[str, str]] = []
     checked_pairs: set[tuple[str, str]] = set()
+    # Set when a write is refused for missing identity: the rest of the
+    # bounded window completes read-only instead of failing the pass here.
+    identity_refusal: str | None = None
     uid = current_user_id.get(None)
     scope = {"user_id": uid} if uid is not None else {}
 
-    memories = await list_memories(
-        pool, status=MemoryStatus.active, limit=500, **scope,
+    memories, embedding_map, next_cursor, cursor_key = await _peek_scan_page(
+        pool, pass_name="contradictions", window=_CONTRADICTION_SCAN_WINDOW,
+        user_id=uid, with_embeddings=True,
     )
-    embedding_map = await _batch_fetch_embeddings(pool, status=MemoryStatus.active)
 
     for mem in memories:
         embedding = embedding_map.get(mem.id)
@@ -404,8 +768,19 @@ async def _find_contradictions(
                 continue
 
             if _content_conflicts(mem.content, other.content):
-                if not dry_run:
-                    await _require_relationship_identity(pool, "contradiction")
+                if not dry_run and identity_refusal is None:
+                    try:
+                        await _require_relationship_identity(
+                            pool, "contradiction",
+                        )
+                    except _ConsolidationIdentityError as exc:
+                        # Scheduled/unauthenticated context: relationship
+                        # writes are refused (logged here). The rest of this
+                        # bounded window still completes read-only instead of
+                        # failing the pass and stalling the sweep before its
+                        # later pages.
+                        identity_refusal = str(exc)
+                if not dry_run and identity_refusal is None:
                     await add_relationship(
                         pool, mem.id, other.id, RelationType.contradicts,
                     )
@@ -414,6 +789,21 @@ async def _find_contradictions(
                     "Contradiction flagged: %s vs %s (sim=%.3f)",
                     mem.id, other.id, result.similarity,
                 )
+
+    if not dry_run:
+        if identity_refusal is not None:
+            # The bounded window completed read-only after the refused
+            # write. Reporting is preserved (warning logged at the first
+            # refused write; the refusal below keeps consolidate()'s
+            # "skipped" report) and only this scope's scan position
+            # advances, so the scheduled sweep still reaches its later
+            # pages. No writes, no authority change.
+            await _advance_scan_cursor(pool, cursor_key, next_cursor)
+            raise _ConsolidationIdentityError(identity_refusal)
+        # The pass completed successfully: record its sweep position. Under
+        # an authenticated caller this joins the pass's own transaction, so
+        # position and relationship writes commit (or roll back) together.
+        await _advance_scan_cursor(pool, cursor_key, next_cursor)
 
     return flagged
 
@@ -649,8 +1039,13 @@ async def consolidate(
     """Run the full consolidation pipeline.
 
     Order: decay → dedup → contradiction detection.
-    Uses a Postgres advisory lock to prevent concurrent runs.
-    Returns a ConsolidationReport summarizing all actions taken.
+    Decay sweeps all eligible rows in one pass (page-bounded reads,
+    review-only). Dedup and contradiction detection scan rotating aging
+    windows (1000 and 500 anchors per run) instead of a fixed newest-first
+    slice, so older memories are covered across successive non-dry-run
+    runs. ``dry_run=True`` previews the next live windows and writes no
+    sweep progress. Uses a Postgres advisory lock to prevent concurrent
+    runs. Returns a ConsolidationReport summarizing all actions taken.
     """
     cfg = config or ConsolidationConfig()
     report = ConsolidationReport()
