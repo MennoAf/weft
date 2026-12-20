@@ -22,6 +22,29 @@ Federation note: every action this loop takes is recorded in two places:
 the override row itself (per-action, TTL'd, source-tagged) and the state
 row's ``actions_taken`` log (per-day narrative). A foreign agent reading
 either table can reconstruct *why* a tier is what it is right now.
+
+Owner scoping (public weft issue #22): the background loop runs outside any
+``acquire()`` context, so under the migration-36 RLS policies an unscoped
+query sees only SYSTEM_GLOBAL sentinel rows — ``check_budget`` would
+aggregate ~$0 and no band would ever fire — while a scheduler runtime role
+that *owns* the tables silently bypasses RLS and would mix every owner's
+spend into one total. Neither branch can safely discover owners from the
+database, so the owner source is trusted operator configuration, never a
+database read. In precedence order: ``CostEnforcementConfig.owner_user_ids``
+(env ``WEFT_COST_ENFORCEMENT_OWNER_USER_IDS``, comma-separated), then the
+existing trusted deployment owner ``WEFT_DEFAULT_USER_ID`` (the same source
+the recall-canary/board scheduler surfaces use). The cycle enforces exactly
+the resolved IDs, one isolated tick per owner: the owner's identity is bound
+(so ``acquire()`` issues ``SET LOCAL app.user_id`` and RLS applies) and
+every budget/state/policy query carries an explicit owner predicate, so
+isolation holds even when the runtime role bypasses RLS. The SYSTEM_GLOBAL
+sentinel is never treated as an owner, and the cycle fails visibly when no
+owners are known — it never silently enforces nothing. Config limits:
+enforcement covers only the configured owners; spend recorded under other
+identities is not enforced until the operator adds them. Residual policy
+decision, deliberately NOT taken here: ``FORCE ROW LEVEL SECURITY`` on the
+cost tables would close the owner-bypass branch at the schema level and is
+deferred as a deployment-wide schema policy.
 """
 
 from __future__ import annotations
@@ -29,12 +52,14 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
 import asyncpg
 
+from weft.auth import current_user_id
 from weft.autonomy import (
     AutonomyOverrideCreate,
     AutonomyTier,
@@ -43,9 +68,10 @@ from weft.autonomy import (
 )
 from weft.config import CostEnforcementConfig, CostThreshold
 from weft.cost_tracking import check_budget
-from weft.db.connection import get_db
+from weft.db.connection import acquire, get_db
 from weft.degradation import update_degradation_state
 from weft.models import _now, _weft_id
+from weft.schema import SYSTEM_GLOBAL_USER_ID
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +125,7 @@ class EnforcementReport:
     actions: list[EnforcementAction] = field(default_factory=list)
     state_row_id: str | None = None
     skipped_reason: str | None = None
+    owner_id: str | None = None  # explicit owner for scheduler per-owner ticks
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -109,6 +136,7 @@ class EnforcementReport:
             "actions": [a.to_dict() for a in self.actions],
             "state_row_id": self.state_row_id,
             "skipped_reason": self.skipped_reason,
+            "owner_id": self.owner_id,
         }
 
 
@@ -132,20 +160,32 @@ def _next_daily_reset(now: datetime | None = None) -> datetime:
 
 
 async def _get_state(
-    pool: asyncpg.Pool, state_date: date,
+    pool: asyncpg.Pool,
+    state_date: date,
+    user_id: str | None = None,
 ) -> tuple[str | None, float, dict[str, Any] | None]:
     """Fetch (id, max_threshold_fired_pct, actions_taken) for today's row.
 
     Returns (None, 0.0, None) if no row exists yet.
+
+    Owner scoping: with an explicit ``user_id`` the row is pinned to that
+    owner — defense-in-depth that does not rely on RLS, required because a
+    scheduler runtime role may bypass RLS as the table owner. With None
+    (request-context callers) the row falls back to the session's
+    ``app.user_id`` GUC, preserving the pre-fan-out behavior. The state row
+    is the per-owner idempotency anchor: it must never match another owner's
+    row, so unlike the budget aggregate the sentinel rows are NOT included.
     """
     row = await get_db(pool).fetchrow(
         """
         SELECT id, max_threshold_fired_pct, actions_taken
         FROM cost_enforcement_state
         WHERE state_date = $1
-          AND user_id = nullif(current_setting('app.user_id', true), '')
+          AND user_id = coalesce($2,
+                nullif(current_setting('app.user_id', true), ''))
         """,
         state_date,
+        user_id,
     )
     if row is None:
         return (None, 0.0, None)
@@ -163,8 +203,14 @@ async def _upsert_state(
     pct_used: float,
     max_threshold_fired_pct: float,
     actions_taken: list[dict[str, Any]],
+    user_id: str | None = None,
 ) -> str:
-    """Insert or update today's enforcement state row. Returns the row id."""
+    """Insert or update today's enforcement state row. Returns the row id.
+
+    The row's owner is the explicit ``user_id`` when given (per-owner
+    scheduler fan-out — never rely on the GUC for identity), else the
+    session's ``app.user_id`` GUC (request-context callers, unchanged).
+    """
     row = await get_db(pool).fetchrow(
         """
         INSERT INTO cost_enforcement_state (
@@ -173,8 +219,8 @@ async def _upsert_state(
         )
         VALUES (
             $1, $2,
-            nullif(current_setting('app.user_id', true), ''),
-            $3, $4, $5, now(), $6::jsonb
+            coalesce($3, nullif(current_setting('app.user_id', true), '')),
+            $4, $5, $6, now(), $7::jsonb
         )
         ON CONFLICT (state_date, user_id) DO UPDATE
             SET max_threshold_fired_pct =
@@ -188,6 +234,7 @@ async def _upsert_state(
         """,
         _weft_id(),
         state_date,
+        user_id,
         max_threshold_fired_pct,
         daily_limit_usd,
         pct_used,
@@ -204,18 +251,35 @@ async def _upsert_state(
 
 async def _resolve_action_targets(
     pool: asyncpg.Pool, demote_actions: list[str],
+    user_id: str | None = None,
 ) -> list[str]:
     """Expand the configured demote_actions list to concrete action names.
 
     ``["*"]`` -> every distinct action in ``autonomy_policies``. Anything
     else is returned verbatim. Empty list -> empty list.
+
+    Owner scoping: with an explicit ``user_id`` the ``*`` expansion reads
+    that owner's enabled policies plus the SYSTEM_GLOBAL sentinel ones —
+    exactly the set the owner's request-path resolver would consult — via a
+    predicate that does not rely on RLS (a scheduler runtime role may bypass
+    it as table owner). With None the behavior is unchanged.
     """
     if not demote_actions:
         return []
     if demote_actions == ["*"]:
-        rows = await get_db(pool).fetch(
-            "SELECT DISTINCT action FROM autonomy_policies WHERE enabled = true"
-        )
+        if user_id is not None:
+            rows = await get_db(pool).fetch(
+                f"""
+                SELECT DISTINCT action FROM autonomy_policies
+                WHERE enabled = true
+                  AND (user_id = $1 OR user_id = '{SYSTEM_GLOBAL_USER_ID}')
+                """,
+                user_id,
+            )
+        else:
+            rows = await get_db(pool).fetch(
+                "SELECT DISTINCT action FROM autonomy_policies WHERE enabled = true"
+            )
         return [r["action"] for r in rows]
     return list(demote_actions)
 
@@ -230,6 +294,7 @@ async def enforce_cost_thresholds(
     *,
     config: CostEnforcementConfig,
     now: datetime | None = None,
+    user_id: str | None = None,
 ) -> EnforcementReport:
     """Single enforcement tick. Idempotent within a daily threshold band.
 
@@ -240,6 +305,16 @@ async def enforce_cost_thresholds(
     Disables cleanly when ``config.enabled`` is False or
     ``config.daily_limit_usd <= 0`` (returns a report with
     ``skipped_reason`` set).
+
+    Owner scoping: without ``user_id`` (MCP request-path callers, existing
+    tests) the tick runs in the caller's existing identity context and all
+    rows are filtered by the session's ``app.user_id`` GUC. With an explicit
+    ``user_id`` (the scheduler's per-owner fan-out) the owner's identity is
+    bound for the duration of the tick — ``acquire()`` issues ``SET LOCAL
+    app.user_id`` so RLS applies and every nested store call shares that
+    connection — and every budget/state/policy query additionally carries an
+    explicit owner predicate, so the tick cannot see or write another
+    owner's rows even when the runtime role bypasses RLS as table owner.
     """
     report = EnforcementReport(daily_limit_usd=config.daily_limit_usd)
 
@@ -253,8 +328,42 @@ async def enforce_cost_thresholds(
         report.skipped_reason = "no_thresholds"
         return report
 
+    if user_id is None:
+        return await _run_tick(
+            pool, config=config, now=now, user_id=None, report=report,
+        )
+
+    # Per-owner scheduler path: bind the owner identity so acquire() scopes
+    # the shared connection (SET LOCAL app.user_id) and nested store calls
+    # inherit it; explicit owner predicates inside _run_tick are the
+    # tenant boundary that survives an RLS-bypassing runtime role.
+    report.owner_id = user_id
+    token = current_user_id.set(user_id)
+    try:
+        async with acquire(pool):
+            return await _run_tick(
+                pool, config=config, now=now, user_id=user_id, report=report,
+            )
+    finally:
+        current_user_id.reset(token)
+
+
+async def _run_tick(
+    pool: asyncpg.Pool,
+    *,
+    config: CostEnforcementConfig,
+    now: datetime | None,
+    user_id: str | None,
+    report: EnforcementReport,
+) -> EnforcementReport:
+    """One enforcement tick body, scoped to ``user_id`` (None = caller's GUC)."""
     # Snapshot today's spend.
-    status = await check_budget(pool, config.daily_limit_usd)
+    status = await check_budget(
+        pool,
+        config.daily_limit_usd,
+        user_id=user_id,
+        scope_to_user=user_id is not None,
+    )
     report.pct_used = status.pct_used
     report.daily_spent_usd = status.daily_spent_usd
 
@@ -275,6 +384,7 @@ async def enforce_cost_thresholds(
             pct_used=status.pct_used,
             max_threshold_fired_pct=0.0,
             actions_taken=[],
+            user_id=user_id,
         )
         report.state_row_id = state_id
         return report
@@ -282,7 +392,7 @@ async def enforce_cost_thresholds(
     report.threshold_band_active = crossed.pct_used
 
     ref_now = now or datetime.now(timezone.utc)
-    state_id, prior_max, prior_actions = await _get_state(pool, ref_now.date())
+    state_id, prior_max, prior_actions = await _get_state(pool, ref_now.date(), user_id)
 
     # Idempotency gate: if today already fired at or above this band, do
     # nothing new. The state row's last_pct_used + last_evaluated_at still
@@ -295,6 +405,7 @@ async def enforce_cost_thresholds(
             pct_used=status.pct_used,
             max_threshold_fired_pct=prior_max,
             actions_taken=prior_actions or [],
+            user_id=user_id,
         )
         report.state_row_id = new_state_id
         return report
@@ -317,7 +428,7 @@ async def enforce_cost_thresholds(
         # weft.config free of weft.autonomy imports. Coerce by value.
         demote_tier = AutonomyTier(band.demote_to.value)
 
-        targets = await _resolve_action_targets(pool, band.demote_actions)
+        targets = await _resolve_action_targets(pool, band.demote_actions, user_id)
         for action_name in targets:
             try:
                 ov = await create_override(
@@ -357,11 +468,14 @@ async def enforce_cost_thresholds(
             ))
 
         # 2) Feed cost_pct_used into degradation evaluation for this band.
+        #    user_id pins the policy read + fire updates to this owner
+        #    (explicit predicates that survive an RLS-bypassing role).
         if band.feed_degradation:
             try:
                 triggered = await update_degradation_state(
                     pool,
                     metrics={"cost_pct_used": status.pct_used},
+                    user_id=user_id,
                 )
             except Exception:
                 logger.exception(
@@ -391,6 +505,7 @@ async def enforce_cost_thresholds(
         pct_used=status.pct_used,
         max_threshold_fired_pct=crossed.pct_used,
         actions_taken=combined_actions,
+        user_id=user_id,
     )
     report.state_row_id = state_id
     report.actions = new_actions
@@ -415,6 +530,95 @@ async def enforce_cost_thresholds(
 _MIN_INTERVAL = 30  # seconds; cost spend doesn't change faster than this in practice
 
 
+def _resolve_configured_owner_ids(
+    config: CostEnforcementConfig,
+) -> list[str]:
+    """Resolve the trusted owner source for one enforcement cycle.
+
+    Sources, in precedence order — both are operator configuration, neither
+    is a database read:
+      1. ``CostEnforcementConfig.owner_user_ids`` — explicit operator list
+         (env: ``WEFT_COST_ENFORCEMENT_OWNER_USER_IDS``, comma-separated).
+      2. ``WEFT_DEFAULT_USER_ID`` — the existing trusted configured owner
+         used by the deployment-wide scheduler surfaces (recall canary,
+         board), reused here so single-owner deployments need no extra
+         config.
+
+    Normalization: strips whitespace, drops empties, deduplicates. The
+    SYSTEM_GLOBAL sentinel is NEVER an owner — sentinel rows are
+    system-owned and globally visible, so a sentinel "pass" would create
+    globally readable overrides rather than a per-owner circuit breaker.
+    Order is preserved so logs are deterministic for a given config.
+    """
+    owners: list[str] = []
+    seen: set[str] = set()
+    for raw in config.owner_user_ids or []:
+        owner = str(raw).strip()
+        if not owner or owner == SYSTEM_GLOBAL_USER_ID:
+            continue
+        if owner not in seen:
+            owners.append(owner)
+            seen.add(owner)
+    if not owners:
+        env_owner = os.environ.get("WEFT_DEFAULT_USER_ID", "").strip()
+        if env_owner and env_owner != SYSTEM_GLOBAL_USER_ID:
+            owners.append(env_owner)
+    return owners
+
+
+async def _run_enforcement_cycle(
+    pool: asyncpg.Pool,
+    *,
+    config: CostEnforcementConfig,
+) -> list[EnforcementReport]:
+    """One scheduler pass: per-owner fan-out (public weft issue #22).
+
+    Enforces exactly the operator-configured owners
+    (``CostEnforcementConfig.owner_user_ids``) — there is deliberately NO
+    database owner enumeration: under the migration-36 RLS policies a
+    cross-user read is invisible to a restricted scheduler role and silently
+    RLS-bypassing for a table-owner role, so configured IDs are the only
+    trusted source.
+
+    Each configured owner gets one :func:`enforce_cost_thresholds` tick in
+    strict isolation: the owner's identity is bound (``acquire()`` issues
+    ``SET LOCAL app.user_id`` so RLS applies) and every budget/state/policy
+    query carries an explicit owner predicate, so no owner's totals, state
+    rows, overrides, or degradation fires bleed into another owner's pass
+    even when the scheduler runtime role bypasses RLS as the table owner.
+
+    Fails VISIBLY when no owners are configured (raises ValueError with the
+    actionable config surface) instead of silently enforcing nothing. Alert
+    isolation: a failure processing one owner is logged and does not abort
+    the remaining owners. Designed to be callable in isolation
+    (unit-testable without the loop machinery).
+    """
+    owner_ids = _resolve_configured_owner_ids(config)
+    if not owner_ids:
+        raise ValueError(
+            "cost_enforcement: no owners known — set "
+            "WEFT_COST_ENFORCEMENT_OWNER_USER_IDS (comma-separated user IDs), "
+            "CostEnforcementConfig.owner_user_ids, or WEFT_DEFAULT_USER_ID. "
+            "The cycle refuses to run without a trusted configured owner "
+            "source."
+        )
+
+    reports: list[EnforcementReport] = []
+    for owner_id in owner_ids:
+        try:
+            reports.append(
+                await enforce_cost_thresholds(
+                    pool, config=config, user_id=owner_id,
+                )
+            )
+        except Exception:
+            logger.exception(
+                "cost_enforcement.owner_cycle_error",
+                extra={"owner_id": owner_id},
+            )
+    return reports
+
+
 async def cost_enforcement_loop(
     pool: asyncpg.Pool,
     *,
@@ -422,8 +626,10 @@ async def cost_enforcement_loop(
 ) -> None:
     """Background task: re-evaluates cost thresholds on a fixed interval.
 
-    Disables cleanly (returns without raising) when config.enabled is False
-    or daily_limit_usd <= 0. Per-cycle errors are logged; the loop continues.
+    Disables cleanly (returns without raising) when config.enabled is False,
+    daily_limit_usd <= 0, or no owner IDs are configured. Per-cycle errors
+    are logged; the loop continues. Each cycle fans out per configured owner
+    — see :func:`_run_enforcement_cycle`.
     """
     if not config.enabled:
         logger.info("cost_enforcement.disabled (config.enabled=False)")
@@ -431,6 +637,19 @@ async def cost_enforcement_loop(
     if config.daily_limit_usd <= 0:
         logger.warning(
             "cost_enforcement.no_limit — daily_limit_usd <= 0; loop disabled"
+        )
+        return
+    if not _resolve_configured_owner_ids(config):
+        # Visible misconfiguration, not a silent no-op: without a trusted
+        # configured owner source the cycle would enforce nothing (or, worse,
+        # depend on RLS-bypassing reads). Disabled until the operator
+        # configures owners.
+        logger.error(
+            "cost_enforcement.no_owners_configured — the cycle refuses to "
+            "run without a trusted configured owner source; set "
+            "WEFT_COST_ENFORCEMENT_OWNER_USER_IDS (comma-separated user IDs), "
+            "CostEnforcementConfig.owner_user_ids, or WEFT_DEFAULT_USER_ID. "
+            "Loop disabled."
         )
         return
 
@@ -446,16 +665,18 @@ async def cost_enforcement_loop(
     try:
         while True:
             try:
-                report = await enforce_cost_thresholds(pool, config=config)
-                if report.actions:
-                    logger.info(
-                        "cost_enforcement.cycle",
-                        extra={
-                            "pct_used": round(report.pct_used, 2),
-                            "band": report.threshold_band_active,
-                            "actions": len(report.actions),
-                        },
-                    )
+                reports = await _run_enforcement_cycle(pool, config=config)
+                for report in reports:
+                    if report.actions:
+                        logger.info(
+                            "cost_enforcement.cycle",
+                            extra={
+                                "owner_id": report.owner_id,
+                                "pct_used": round(report.pct_used, 2),
+                                "band": report.threshold_band_active,
+                                "actions": len(report.actions),
+                            },
+                        )
             except Exception:
                 logger.exception("cost_enforcement.cycle_error")
 

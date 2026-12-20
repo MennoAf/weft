@@ -267,11 +267,25 @@ class CostThreshold(BaseModel):
 
 
 class CostEnforcementConfig(BaseModel):
-    """Runtime config for the cost enforcement loop."""
+    """Runtime config for the cost enforcement loop.
+
+    ``owner_user_ids`` is the explicit operator-configured owner source for
+    the scheduler's per-owner enforcement fan-out (public weft issue #22):
+    env ``WEFT_COST_ENFORCEMENT_OWNER_USER_IDS``, comma-separated. When
+    unset, the cycle falls back to the existing trusted deployment owner
+    ``WEFT_DEFAULT_USER_ID`` (the same configured source the recall-canary
+    and board scheduler surfaces use). Owners are never discovered from the
+    database: a cross-user read is invisible (or, for a table-owner runtime
+    role, RLS-bypassing) under the migration-36 RLS policies and cannot be
+    trusted from a restricted scheduler role. The SYSTEM_GLOBAL sentinel is
+    never treated as an owner, and the cycle fails visibly when no owners
+    are known.
+    """
 
     enabled: bool = False
     interval_seconds: int = 300
     daily_limit_usd: float = 50.0
+    owner_user_ids: list[str] = Field(default_factory=list)
     thresholds: list[CostThreshold] = Field(
         default_factory=lambda: [
             CostThreshold(pct_used=75.0, notify=True),
@@ -822,6 +836,16 @@ def load_config(project_dir: str | Path | None = None) -> WeftConfig:
         config.daily_brief.channel = brief_channel.strip()
     if brief_channel_type := os.environ.get("WEFT_DAILY_BRIEF_CHANNEL_TYPE"):
         config.daily_brief.channel_type = brief_channel_type.strip()
+
+    # Cost enforcement owner scoping (public weft issue #22): explicit
+    # operator-configured owner IDs, comma-separated. The SYSTEM_GLOBAL
+    # sentinel is ignored by the cycle; an empty (or unset) list makes the
+    # enforcement loop disable itself with a loud startup error rather than
+    # silently enforcing nothing.
+    if cost_owner_ids := os.environ.get("WEFT_COST_ENFORCEMENT_OWNER_USER_IDS"):
+        config.cost_enforcement.owner_user_ids = [
+            part.strip() for part in cost_owner_ids.split(",") if part.strip()
+        ]
 
     if config.env is WeftEnv.production and not migration_mode:
         raise ValueError(

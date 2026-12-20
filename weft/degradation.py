@@ -23,6 +23,7 @@ from weft.models import (
     DegradationTriggerType,
     _weft_id,
 )
+from weft.schema import SYSTEM_GLOBAL_USER_ID
 
 logger = logging.getLogger(__name__)
 
@@ -228,28 +229,57 @@ async def delete_policy(pool: asyncpg.Pool, policy_id: str) -> bool:
 async def record_fire(
     pool: asyncpg.Pool,
     policy_id: str,
+    *,
+    user_id: str | None = None,
 ) -> DegradationPolicy | None:
     """Record a policy firing — increments fire_count and updates last_fired_at.
 
     If max_fires is reached, status transitions to 'fired'.
     Returns the updated policy or None if not found.
+
+    Owner scoping: with an explicit ``user_id`` (the scheduler's per-owner
+    fan-out) the UPDATE additionally carries ``user_id = $2`` — the same
+    predicate the migration-36 RLS USING clause applies under a restricted
+    role — so a fire never touches another owner's (or the SYSTEM_GLOBAL
+    sentinel's) row even when the runtime role bypasses RLS as table owner.
+    A foreign policy id then matches zero rows and returns None. With None
+    (request-context callers) behavior is unchanged.
     """
-    row = await get_db(pool).fetchrow(
-        """
-        UPDATE degradation_policies
-        SET fire_count = fire_count + 1,
-            last_fired_at = now(),
-            status = CASE
-                WHEN max_fires IS NOT NULL AND fire_count + 1 >= max_fires
-                THEN 'fired'
-                ELSE status
-            END,
-            updated_at = now()
-        WHERE id = $1
-        RETURNING *
-        """,
-        policy_id,
-    )
+    if user_id is not None:
+        row = await get_db(pool).fetchrow(
+            """
+            UPDATE degradation_policies
+            SET fire_count = fire_count + 1,
+                last_fired_at = now(),
+                status = CASE
+                    WHEN max_fires IS NOT NULL AND fire_count + 1 >= max_fires
+                    THEN 'fired'
+                    ELSE status
+                END,
+                updated_at = now()
+            WHERE id = $1 AND user_id = $2
+            RETURNING *
+            """,
+            policy_id,
+            user_id,
+        )
+    else:
+        row = await get_db(pool).fetchrow(
+            """
+            UPDATE degradation_policies
+            SET fire_count = fire_count + 1,
+                last_fired_at = now(),
+                status = CASE
+                    WHEN max_fires IS NOT NULL AND fire_count + 1 >= max_fires
+                    THEN 'fired'
+                    ELSE status
+                END,
+                updated_at = now()
+            WHERE id = $1
+            RETURNING *
+            """,
+            policy_id,
+        )
     return _row_to_policy(row) if row else None
 
 
@@ -271,6 +301,7 @@ async def get_active_policies(
     *,
     trigger_type: DegradationTriggerType | None = None,
     project_id: str | None = None,
+    user_id: str | None = None,
 ) -> list[DegradationPolicy]:
     """Return active policies that are eligible to fire.
 
@@ -278,6 +309,14 @@ async def get_active_policies(
     - Non-active policies
     - Policies still in cooldown
     - Policies that have reached max_fires
+
+    Owner scoping: with an explicit ``user_id`` (the scheduler's per-owner
+    fan-out) the query additionally carries ``user_id = $N OR user_id =
+    <SYSTEM_GLOBAL sentinel>`` — exactly the row set the migration-36 RLS
+    SELECT policy exposes to a scoped owner — so an RLS-bypassing runtime
+    role (table owner) still reads only that owner's policies plus the
+    global ones, never another owner's. With None (request-context
+    callers) behavior is unchanged.
     """
     conditions = ["status = 'active'"]
     params: list = []
@@ -293,6 +332,13 @@ async def get_active_policies(
     conditions.append(
         "(max_fires IS NULL OR fire_count < max_fires)"
     )
+
+    if user_id is not None:
+        conditions.append(
+            f"(user_id = ${idx} OR user_id = '{SYSTEM_GLOBAL_USER_ID}')"
+        )
+        params.append(user_id)
+        idx += 1
 
     if trigger_type is not None:
         conditions.append(f"trigger_type = ${idx}")
@@ -322,6 +368,7 @@ async def update_degradation_state(
     *,
     metrics: dict[str, float | int],
     project_id: str | None = None,
+    user_id: str | None = None,
 ) -> list[dict]:
     """Evaluate current metrics against active degradation policies.
 
@@ -336,8 +383,15 @@ async def update_degradation_state(
       - "tokens_used": total tokens consumed
 
     Returns list of dicts: [{policy_id, name, action, reason, ...}, ...]
+
+    Owner scoping: with an explicit ``user_id`` (the scheduler's per-owner
+    fan-out in ``weft.cost_enforcement``) both the policy read and every
+    fire update are pinned to that owner via explicit predicates that hold
+    even when the runtime role bypasses RLS as table owner — fire counts
+    never cross owners. With None (request-context callers) the calls run
+    in the caller's existing identity context, unchanged.
     """
-    active = await get_active_policies(pool, project_id=project_id)
+    active = await get_active_policies(pool, project_id=project_id, user_id=user_id)
     triggered: list[dict] = []
 
     for policy in active:
@@ -345,7 +399,7 @@ async def update_degradation_state(
         if match is None:
             continue
 
-        fired = await record_fire(pool, policy.id)
+        fired = await record_fire(pool, policy.id, user_id=user_id)
         if fired is None:
             continue
 
