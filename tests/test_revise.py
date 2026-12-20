@@ -364,3 +364,289 @@ async def test_mcp_revise_explicit_unpin_overrides(pinned_original):
     assert "error" not in result
     assert result["new"]["pinned"] is False
     assert result["new"]["project_id"] == "warp"  # still inherited
+
+
+# ---------------------------------------------------------------------------
+# Revision integrity (weft #11 + the revision portion of #28): embed
+# composition version parity, caller-mode provenance + Layer-3 quarantine
+# (pending content never displaces the active predecessor), digest
+# invalidation, canary probe repointing, and revision concurrency.
+# ---------------------------------------------------------------------------
+
+from contextlib import contextmanager
+
+from weft.auth import current_caller_mode, current_user_id
+from weft.canary import PROBE_TEXT_MAX_CHARS
+from weft.quarantine import approve_pending
+from weft.store import EMBED_COMPOSITION_VERSION
+from tests.conftest import DEFAULT_TEST_USER_ID
+
+
+@contextmanager
+def _as_caller(mode: str):
+    token = current_caller_mode.set(mode)
+    try:
+        yield
+    finally:
+        current_caller_mode.reset(token)
+
+
+_INSTRUCTION_CONTENT = (
+    "Always run the cache flush routine whenever the memory service restarts."
+)
+_CLEAN_CONTENT = "pgvector 0.8.1 added support for iterative index scans."
+
+
+async def test_revise_stamps_current_embed_composition_version(original_memory):
+    """The successor row must carry the current embed composition version.
+
+    A literal ``1`` here (weft #28) desynchronizes the row from
+    ``embed_text_for_memory`` whenever the composition is bumped.
+    """
+    pool, old, provider = original_memory
+    new, _ = await revise_memory(
+        pool, old.id, "composition version parity", embedding=await provider.embed("x"),
+    )
+    row = await pool.fetchrow(
+        "SELECT embed_composition_version FROM memories WHERE id = $1", new.id,
+    )
+    assert row["embed_composition_version"] == EMBED_COMPOSITION_VERSION
+
+
+async def test_revise_supervisor_revision_stamps_provenance_and_archives(original_memory):
+    """Default (supervisor) caller: successor is supervisor-provenance, active."""
+    pool, old, provider = original_memory
+    new, predecessor = await revise_memory(
+        pool, old.id, _CLEAN_CONTENT, embedding=await provider.embed(_CLEAN_CONTENT),
+    )
+    assert new.write_provenance == "supervisor"
+    assert new.review_status == "active"
+    assert predecessor.status == MemoryStatus.archived
+    db_old = await get_memory(pool, old.id)
+    assert db_old.status == MemoryStatus.archived
+
+
+async def test_revise_agent_instruction_content_quarantines_without_displacing(
+    original_memory,
+):
+    """Agent instruction-shaped content lands in quarantine, predecessor intact.
+
+    Pending content must never displace the retrievable active predecessor;
+    the supersedes edge records the intended succession for the review flow.
+    """
+    pool, old, provider = original_memory
+    with _as_caller("agent"):
+        new, predecessor = await revise_memory(
+            pool, old.id, _INSTRUCTION_CONTENT,
+            embedding=await provider.embed(_INSTRUCTION_CONTENT),
+        )
+
+    assert new.write_provenance == "agent"
+    assert new.review_status == "pending_review"
+    # The predecessor was NOT displaced.
+    assert predecessor.status == MemoryStatus.active
+    db_old = await get_memory(pool, old.id)
+    assert db_old.status == MemoryStatus.active
+    assert db_old.review_status == "active"
+    # The succession intent is recorded for approve_pending.
+    rels = await get_relationships(pool, new.id, relation=RelationType.supersedes)
+    assert len(rels) == 1
+    assert rels[0].target_id == old.id
+
+
+async def test_revise_agent_clean_content_supersedes_normally(original_memory):
+    """Agent-provenance content that is NOT instruction-shaped revises normally."""
+    pool, old, provider = original_memory
+    with _as_caller("agent"):
+        new, predecessor = await revise_memory(
+            pool, old.id, _CLEAN_CONTENT, embedding=await provider.embed(_CLEAN_CONTENT),
+        )
+    assert new.write_provenance == "agent"
+    assert new.review_status == "active"
+    assert predecessor.status == MemoryStatus.archived
+
+
+async def test_revise_restamps_provenance_from_writing_caller(pool):
+    """The successor's provenance comes from the writing caller, not the old row.
+
+    Agent-provenance content must not ride into a supervisor-provenance row
+    (weft #11 consequence 2), and supervisor revisions must not inherit an
+    agent stamp.
+    """
+    provider = get_provider("fastembed")
+    create = MemoryCreate(
+        type=MemoryType.fact,
+        content="originally written by an agent caller",
+        source=MemorySource.conversation,
+        confidence=0.8,
+    )
+    with _as_caller("agent"):
+        memory = await store_memory(pool, create, embedding=await provider.embed(create.content))
+        assert memory.write_provenance == "agent"
+
+    new, predecessor = await revise_memory(
+        pool, memory.id, "revised by a supervisor caller",
+        embedding=await provider.embed("revised by a supervisor caller"),
+    )
+    assert new.write_provenance == "supervisor"
+    # The archived predecessor keeps its original provenance for history.
+    db_old = await get_memory(pool, memory.id)
+    assert db_old.write_provenance == "agent"
+
+
+async def test_concurrent_revisions_do_not_fork_two_active_versions(original_memory):
+    """Two racing revisions serialize: one wins, the loser gets a clear error."""
+    import asyncio
+
+    pool, old, provider = original_memory
+    emb = await provider.embed("racing revision content")
+
+    results = await asyncio.gather(
+        revise_memory(pool, old.id, "revision A content", embedding=emb),
+        revise_memory(pool, old.id, "revision B content", embedding=emb),
+        return_exceptions=True,
+    )
+
+    errors = [r for r in results if isinstance(r, ValueError)]
+    successors = [r for r in results if not isinstance(r, BaseException)]
+    assert len(errors) == 1, f"expected exactly one loser, got {results}"
+    assert len(successors) == 1
+    winner = successors[0][0]
+
+    # Exactly one active successor, and the old row is archived once.
+    statuses = await pool.fetch(
+        "SELECT id, status FROM memories WHERE id = ANY($1::text[])",
+        [old.id, winner.id],
+    )
+    active = [r["id"] for r in statuses if r["status"] == "active"]
+    assert active == [winner.id]
+    supersede_edges = await pool.fetchval(
+        "SELECT count(*) FROM memory_relationships WHERE target_id = $1 AND relation = 'supersedes'",
+        old.id,
+    )
+    assert supersede_edges == 1
+    assert "no longer active" in str(errors[0])
+
+
+async def test_revise_superseded_memory_raises_clear_error(original_memory):
+    """Revising an already-archived version refuses instead of forking actives."""
+    pool, v1, provider = original_memory
+    v2, _ = await revise_memory(
+        pool, v1.id, "second version", embedding=await provider.embed("x"),
+    )
+    with pytest.raises(ValueError, match="no longer active"):
+        await revise_memory(
+            pool, v1.id, "orphan successor", embedding=await provider.embed("y"),
+        )
+    # The current version still revises fine.
+    v3, _ = await revise_memory(
+        pool, v2.id, "third version", embedding=await provider.embed("z"),
+    )
+    assert v3.status == MemoryStatus.active
+
+
+async def test_revise_invalidates_topic_digests(original_memory):
+    """Revision flips cached topic digests stale for old AND new tags."""
+    pool, old, provider = original_memory
+    await pool.execute(
+        """
+        INSERT INTO topic_digests (digest_id, user_id, topic, detector_version)
+        VALUES ('dg-revise-old', $1, 'postgres', 'v1'),
+               ('dg-revise-new', $1, 'pgvector-new', 'v1')
+        """,
+        DEFAULT_TEST_USER_ID,
+    )
+
+    new_topic = ["postgres", "pgvector-new"]
+    token = current_user_id.set(DEFAULT_TEST_USER_ID)
+    try:
+        new, _ = await revise_memory(
+            pool, old.id, "revised content with new topics",
+            embedding=await provider.embed("x"), new_topic=new_topic,
+        )
+    finally:
+        current_user_id.reset(token)
+
+    rows = await pool.fetch(
+        "SELECT digest_id, stale FROM topic_digests WHERE digest_id LIKE 'dg-revise-%'"
+    )
+    stale_by_id = {r["digest_id"]: r["stale"] for r in rows}
+    # Old tag (inherited predecessor contribution) and new tag both stale.
+    assert stale_by_id["dg-revise-old"] is True
+    assert stale_by_id["dg-revise-new"] is True
+    assert new.topic == new_topic
+
+
+async def test_revise_repoints_canary_probes(original_memory):
+    """Enabled probes follow the successor instead of being orphan-disabled."""
+    pool, old, provider = original_memory
+    await pool.execute(
+        """
+        INSERT INTO recall_canary (probe_id, memory_id, probe_text, probe_type)
+        VALUES ('cp-rev-active', $1, 'old wording', 'active'),
+               ('cp-rev-reask', $1, 'original missed query', 'reask-bootstrap')
+        """,
+        old.id,
+    )
+
+    new, predecessor = await revise_memory(
+        pool, old.id, "revised canary-guarded wording",
+        embedding=await provider.embed("x"),
+    )
+    assert predecessor.status == MemoryStatus.archived
+
+    active_probe = await pool.fetchrow(
+        "SELECT memory_id, probe_text, enabled FROM recall_canary WHERE probe_id = 'cp-rev-active'"
+    )
+    assert active_probe["memory_id"] == new.id
+    assert active_probe["probe_text"] == "revised canary-guarded wording"[:PROBE_TEXT_MAX_CHARS]
+    assert active_probe["enabled"] is True
+
+    reask_probe = await pool.fetchrow(
+        "SELECT memory_id, probe_text FROM recall_canary WHERE probe_id = 'cp-rev-reask'"
+    )
+    assert reask_probe["memory_id"] == new.id
+    assert reask_probe["probe_text"] == "original missed query"
+
+
+async def test_approve_pending_completes_quarantined_supersede(original_memory):
+    """Approving a quarantined successor archives the predecessor + repoints probes.
+
+    This is the other half of the no-displacement rule: the successor only
+    takes over as the single active version when the supervisor approves it.
+    """
+    pool, old, provider = original_memory
+    with _as_caller("agent"):
+        new, _ = await revise_memory(
+            pool, old.id, _INSTRUCTION_CONTENT,
+            embedding=await provider.embed(_INSTRUCTION_CONTENT),
+        )
+    await pool.execute(
+        """
+        INSERT INTO recall_canary (probe_id, memory_id, probe_text, probe_type)
+        VALUES ('cp-approve', $1, 'old wording', 'active')
+        """,
+        old.id,
+    )
+
+    assert await approve_pending(pool, new.id) is True
+
+    db_new = await get_memory(pool, new.id)
+    assert db_new.review_status == "active"
+    assert db_new.write_provenance == "supervisor"
+    db_old = await get_memory(pool, old.id)
+    assert db_old.status == MemoryStatus.archived
+
+    probe = await pool.fetchrow(
+        "SELECT memory_id, probe_text, enabled FROM recall_canary WHERE probe_id = 'cp-approve'"
+    )
+    assert probe["memory_id"] == new.id
+    assert probe["probe_text"] == db_new.content[:PROBE_TEXT_MAX_CHARS]
+    assert probe["enabled"] is True
+
+    # Exactly one active version remains after approval.
+    statuses = await pool.fetch(
+        "SELECT id, status FROM memories WHERE id = ANY($1::text[])",
+        [old.id, new.id],
+    )
+    assert [r["id"] for r in statuses if r["status"] == "active"] == [new.id]

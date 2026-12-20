@@ -28,6 +28,7 @@ from weft.models import (
     MemoryType,
     RelationType,
 )
+from weft.revise import revise_memory
 from weft.store import (
     add_relationship,
     list_memories,
@@ -809,6 +810,7 @@ async def check_dedup_on_store(
     memory_type: MemoryType | None = None,
     project_id: str | object = _UNSET,
     threshold: float = _DEFAULT_DEDUP_THRESHOLD,
+    topic: list[str] | None = None,
 ) -> DedupResult:
     """Check for near-duplicate active memories before storing.
 
@@ -832,6 +834,16 @@ async def check_dedup_on_store(
     All memory types reaching this function via weft_remember are "associative types"
     (belief/preference/fact-style); the ingest pipeline writes via store_memory directly
     and never calls this function.
+
+    The same-scope "revise" action goes through the versioned supersede flow
+    (:func:`weft.revise.revise_memory`), never an in-place overwrite: the
+    predecessor is archived with its original wording, provenance and review
+    status; the successor is stamped with the writing caller's provenance, the
+    Layer-3 instruction-shape quarantine, the current embed composition
+    version, and ``topic`` (pass the same list the ``embedding`` was computed
+    from so ``embed_text_for_memory(content, topic)`` matches the stored
+    vector; None inherits the predecessor's topics). A quarantined successor
+    does not displace the active predecessor — it awaits supervisor review.
 
     Pinned memories are never revised or auto-merged — new content stores separately.
     Returns DedupResult with is_duplicate=False if no match found.
@@ -944,22 +956,50 @@ async def check_dedup_on_store(
     )
 
     if new_is_substantive:
-        # Revise existing memory with new content
+        # Revise via the versioned supersede flow: archive the predecessor
+        # with its original wording and provenance, insert the successor with
+        # the writing caller's provenance/quarantine stamp and the caller's
+        # topic list (so the stored vector matches embed_text_for_memory).
         merged_confidence = max(existing.confidence, new_confidence)
-        updated = await update_memory(
-            pool,
-            existing.id,
-            content=content,
-            confidence=merged_confidence,
-            embedding=embedding,
-        )
+        try:
+            revised, _predecessor = await revise_memory(
+                pool,
+                existing.id,
+                content,
+                embedding=embedding,
+                new_confidence=merged_confidence,
+                new_topic=topic,
+            )
+        except ValueError as exc:
+            # The row was superseded or archived between the vector search and
+            # the revise (race with a concurrent revision or consolidation
+            # decay). Fall through so the caller stores the new memory
+            # normally — dedup will catch it on the next write.
+            logger.info(
+                "Pre-insert dedup: revise skipped for %s (%s); storing new memory",
+                existing.id, exc,
+            )
+            return DedupResult(is_duplicate=False)
+        if revised.review_status == "pending_review":
+            # Quarantined successor: the active predecessor was NOT displaced
+            # and remains the retrievable memory until supervisor approval.
+            logger.info(
+                "Pre-insert dedup: revision of %s quarantined as %s (sim=%.3f)",
+                existing.id, revised.id, sim,
+            )
+            return DedupResult(
+                is_duplicate=True,
+                existing_memory=existing,
+                similarity=sim,
+                action="revised",
+            )
         logger.info(
-            "Pre-insert dedup: revised %s (sim=%.3f, new content %d chars)",
-            existing.id, sim, len(content),
+            "Pre-insert dedup: revised %s -> %s (sim=%.3f, new content %d chars)",
+            existing.id, revised.id, sim, len(content),
         )
         return DedupResult(
             is_duplicate=True,
-            existing_memory=updated or existing,
+            existing_memory=revised,
             similarity=sim,
             action="revised",
         )

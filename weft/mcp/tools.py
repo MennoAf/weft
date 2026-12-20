@@ -715,6 +715,7 @@ async def weft_remember(
                     new_confidence=confidence,
                     memory_type=create.type,
                     project_id=resolved_project,
+                    topic=create.topic,
                 )
                 if dedup.is_duplicate:
                     # facet_appended (cross-project auto-merge) or within-project dedup

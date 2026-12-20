@@ -216,6 +216,53 @@ async def enroll_canary(
     return probe_id
 
 
+async def repoint_probes_after_supersede(
+    pool: asyncpg.Pool,
+    old_memory_id: str,
+    new_memory_id: str,
+    new_content: str,
+) -> int:
+    """Repoint enabled probes from a superseded memory to its successor.
+
+    Whoever archives a memory calls this so its probes keep auditing the live
+    version instead of being permanently disabled by the audit's orphan-probe
+    hygiene pass (Phase 1.5 in ``run_canary_audit``).
+
+    ``active`` probes carry the memory's own content as their probe text, so
+    they also refresh to the successor's wording (truncated to
+    ``PROBE_TEXT_MAX_CHARS``, the same rule as enrollment). ``reask-bootstrap``
+    probes keep their original missed-query text, which stays valid as long as
+    the successor satisfies the same query.
+
+    Scoped by the caller's ``app.user_id`` GUC via the recall_canary UPDATE
+    policy — same convention as :func:`enroll_canary`.
+
+    Returns:
+        The number of probes repointed.
+    """
+    result = await get_db(pool).execute(
+        """
+        UPDATE recall_canary
+        SET memory_id = $2,
+            probe_text = CASE WHEN probe_type = 'active'
+                              THEN $3 ELSE probe_text END
+        WHERE memory_id = $1 AND enabled = TRUE
+        """,
+        old_memory_id,
+        new_memory_id,
+        new_content[:PROBE_TEXT_MAX_CHARS],
+    )
+    repointed = int(result.rsplit(" ", 1)[-1]) if result else 0
+    if repointed:
+        logger.info(
+            "repoint_probes_after_supersede: %d probe(s) %s -> %s",
+            repointed,
+            old_memory_id,
+            new_memory_id,
+        )
+    return repointed
+
+
 # ---------------------------------------------------------------------------
 # Bootstrap: is_reask_miss → reask-bootstrap probes
 # ---------------------------------------------------------------------------

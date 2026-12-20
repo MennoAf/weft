@@ -288,8 +288,15 @@ async def approve_pending(pool: asyncpg.Pool, memory_id: str) -> bool:
 
     Re-provenances to ``supervisor`` AND flips ``review_status`` to
     ``active`` so future retrievals surface it normally and Face mode
-    no longer wraps it with the untrusted prefix. Returns True on a
-    real promotion, False if the row wasn't pending.
+    no longer wraps it with the untrusted prefix.
+
+    When the approved row is a *revision successor* (it carries a
+    ``supersedes`` edge), any still-active predecessor it supersedes is
+    archived here and its canary probes repointed. A quarantined revision
+    never displaced its predecessor at write time, so approval is the moment
+    the successor takes over as the single active version.
+
+    Returns True on a real promotion, False if the row wasn't pending.
     """
     result = await get_db(pool).execute(
         """
@@ -304,8 +311,58 @@ async def approve_pending(pool: asyncpg.Pool, memory_id: str) -> bool:
     # asyncpg returns 'UPDATE n' — extract the count.
     affected = int(result.rsplit(" ", 1)[-1]) if result else 0
     if affected:
+        await _take_over_from_superseded_predecessors(pool, memory_id)
         logger.info("quarantine: approved pending memory %s", memory_id)
     return affected > 0
+
+
+async def _take_over_from_superseded_predecessors(
+    pool: asyncpg.Pool, memory_id: str
+) -> None:
+    """Archive the active predecessors an approved successor supersedes.
+
+    Plain quarantined writes carry no ``supersedes`` edge, so this is a no-op
+    for them. The canary probe repoint is best-effort: a failed repoint only
+    leaves probes to be disabled by the audit's orphan hygiene pass, it never
+    fails the approval.
+    """
+    predecessors = await get_db(pool).fetch(
+        """
+        SELECT r.target_id
+        FROM memory_relationships r
+        JOIN memories p ON p.id = r.target_id AND p.status = 'active'
+        WHERE r.source_id = $1 AND r.relation = 'supersedes'
+        """,
+        memory_id,
+    )
+    if not predecessors:
+        return
+    for pred in predecessors:
+        await get_db(pool).execute(
+            "UPDATE memories SET status = 'archived', updated_at = now() "
+            "WHERE id = $1 AND status = 'active'",
+            pred["target_id"],
+        )
+    try:
+        from weft.canary import repoint_probes_after_supersede
+        content = await get_db(pool).fetchval(
+            "SELECT content FROM memories WHERE id = $1", memory_id
+        )
+        for pred in predecessors:
+            await repoint_probes_after_supersede(
+                pool, pred["target_id"], memory_id, content or ""
+            )
+    except Exception as exc:
+        logger.warning(
+            "quarantine: canary repoint after approve failed (id=%s): %s",
+            memory_id,
+            exc,
+        )
+    logger.info(
+        "quarantine: approved successor %s archived %d superseded predecessor(s)",
+        memory_id,
+        len(predecessors),
+    )
 
 
 async def reject_pending(pool: asyncpg.Pool, memory_id: str) -> bool:
