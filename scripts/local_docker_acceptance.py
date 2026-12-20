@@ -1553,6 +1553,66 @@ def _operation_timeout(args: argparse.Namespace, cap: float, deadline: float | N
     return max(0.001, min(float(getattr(args, "timeout", 120.0)), cap, remaining))
 
 
+_LOCAL_TOKEN_ISSUE_COMMAND_PREFIX = (
+    "exec", "--interactive=false", "-T", "app", "/app/.venv/bin/python", "-m", "weft", "tokens", "issue",
+)
+
+
+def _parse_issued_local_token(stdout: str, stderr: str) -> str:
+    """Extract the plaintext bearer printed once by ``weft tokens issue``.
+
+    The command's stdout carries the credential, so that stdout is never
+    embedded in a diagnostic; only sanitized stderr may accompany a parse
+    failure.  The token is registered for redaction before it is returned so
+    any later accidental capture is rewritten to ``[REDACTED]``.
+    """
+    match = re.search(r"^Token: (\S+)\s*$", stdout, flags=re.MULTILINE)
+    if match is None:
+        raise AcceptanceFailure(
+            "distinct owner provisioning did not print a token: " + _safe_text(stderr)
+        )
+    token = match.group(1)
+    _REDACTION_VALUES.add(token)
+    return token
+
+
+def _provision_distinct_owner_token(
+    prefix: list[str],
+    compose_file: Path,
+    project_name: str,
+    env: dict[str, str],
+    user_id: str,
+    label: str,
+    timeout: float,
+) -> str:
+    """Issue a bearer token for an isolated second owner via the local CLI.
+
+    MCP token issuance is self-only, so the cross-owner wall is provisioned by
+    running the operator CLI inside the app container.  The command line
+    carries only the synthetic user id and label; the returned plaintext is
+    held in process memory and never written to a command line, log, receipt,
+    or checkpoint.
+    """
+    result = _run_compose(
+        prefix,
+        compose_file,
+        project_name,
+        [
+            *_LOCAL_TOKEN_ISSUE_COMMAND_PREFIX,
+            "--user-id", user_id,
+            "--mode", "supervisor",
+            "--label", label,
+        ],
+        env,
+        timeout,
+    )
+    if result.returncode:
+        raise AcceptanceFailure(
+            "distinct owner token provisioning failed: " + _safe_text(result.stderr)
+        )
+    return _parse_issued_local_token(result.stdout, result.stderr)
+
+
 def run_acceptance(args: argparse.Namespace) -> AcceptanceReceipt:
     """Execute the complete bounded acceptance workflow."""
     global _ACTIVE_RECEIPT, _ACTIVE_CHECKPOINT, _FINALIZING, _FINALIZATION_RUNNING, _SIGNALS_FROZEN
@@ -2019,25 +2079,20 @@ def run_acceptance(args: argparse.Namespace) -> AcceptanceReceipt:
             "prime_wrong_project",
         )
 
-        # Owner wall: issue a separate token and prove it cannot read this owner's memory.
+        # Owner wall: provision an isolated second owner through the local CLI
+        # inside the app container — MCP issuance is self-only, so no bearer can
+        # mint another owner's token — and prove it cannot read this owner's
+        # memory.
         distinct_owner = str(uuid.uuid4())
-        issued = _mcp_call_checkpointed(
-            base_url,
-            mcp_headers,
-            bearer,
-            "weft_token_issue",
-            {
-                "user_id": distinct_owner,
-                "caller_mode": "supervisor",
-                "label": f"local-rc-isolation-{run_id}",
-            },
-            request_id,
+        distinct_bearer = _provision_distinct_owner_token(
+            prefix,
+            args.compose_file,
+            project_name,
+            environment,
+            distinct_owner,
+            f"local-rc-isolation-{run_id}",
             args.timeout,
         )
-        request_id += 1
-        distinct_bearer = issued.get("token")
-        if not isinstance(distinct_bearer, str) or not distinct_bearer:
-            raise AcceptanceFailure(f"token issue did not return a distinct owner token: {issued}")
         _, distinct_headers = _mcp_initialize(base_url, distinct_bearer, args.timeout)
         isolated_recall = _mcp_call_checkpointed(
             base_url,
