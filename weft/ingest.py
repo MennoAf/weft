@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 
 from weft.embeddings.base import EmbeddingProvider
 from weft.models import MemorySource, MemoryType
-from weft.store import upsert_by_topic
+from weft.store import embed_text_for_memory, upsert_by_topic
 from weft.text_generation import GenerationRequest, TextGenerationProvider, model_for_role, provider_for_role
 
 logger = logging.getLogger(__name__)
@@ -350,16 +350,23 @@ async def run_ingest(
     )
 
     # 6. Store architecture overview
+    # The stored vector must be the embedding of embed_text_for_memory(content,
+    # topic) for the exact topics stored on the row (embed_composition_version
+    # contract) — embedding the raw overview would stamp version 1 while
+    # actually producing a content-only vector.
+    arch_topics = ["codebase-map", project_id]
     arch_embedding = None
     if embedding_provider:
         try:
-            arch_embedding = await embedding_provider.embed(overview)
+            arch_embedding = await embedding_provider.embed(
+                embed_text_for_memory(overview, arch_topics)
+            )
         except Exception as exc:
             logger.warning("Failed to embed architecture overview: %s", exc)
 
     await upsert_by_topic(
         pool,
-        topic=["codebase-map", project_id],
+        topic=arch_topics,
         project_id=project_id,
         content=overview,
         memory_type=MemoryType.architecture,
@@ -371,16 +378,19 @@ async def run_ingest(
     # 7. Store each file summary
     review_at = datetime.now(timezone.utc) + timedelta(days=30)
     for rel, summary in summaries.items():
+        file_topics = [f"file:{rel}", project_id]
         file_embedding = None
         if embedding_provider:
             try:
-                file_embedding = await embedding_provider.embed(summary)
+                file_embedding = await embedding_provider.embed(
+                    embed_text_for_memory(summary, file_topics)
+                )
             except Exception as exc:
                 logger.warning("Failed to embed summary for %s: %s", rel, exc)
 
         await upsert_by_topic(
             pool,
-            topic=[f"file:{rel}", project_id],
+            topic=file_topics,
             project_id=project_id,
             content=summary,
             memory_type=MemoryType.fact,

@@ -1043,8 +1043,20 @@ async def upsert_by_topic(
     """Find a memory by exact topic array + project_id match; update or create.
 
     Uses a transaction to ensure atomicity. If a matching active memory exists,
-    updates its content, confidence, updated_at, and optionally embedding.
-    Otherwise creates a new memory with all provided fields.
+    updates its content, confidence, token_count, topics, updated_at, and
+    optionally embedding. Otherwise creates a new memory with all provided
+    fields.
+
+    The topic lookup matches by set equality (``@>`` and ``<@``), so a row
+    stored with the same set but a different order or duplicates is still
+    selected; the update rewrites the stored array to exactly the passed
+    topics so the stored vector — composed from the passed order via
+    ``embed_text_for_memory`` — keeps matching the stored topics.
+
+    When ``embedding`` is None, the stored vector is preserved only if the
+    update leaves content and the ordered topic unchanged; otherwise it is
+    NULLed (a stale vector must not survive a text change) and the NULL-vector
+    re-embed backfill can recover it from the canonical composition.
 
     Returns the updated or newly created Memory.
     """
@@ -1083,6 +1095,15 @@ async def upsert_by_topic(
                 params: list = [content, confidence]
                 idx = 3
 
+                # Rewrite the stored topic array to exactly the passed topics.
+                # The lookup matched by set equality only, so the old array may
+                # differ in order or duplicates; keeping it would leave the
+                # stored topics disagreeing with the vector, which was composed
+                # from the passed order (embed_text_for_memory contract).
+                sets.append(f"topic = ${idx}")
+                params.append(topic)
+                idx += 1
+
                 sets.append(f"token_count = ${idx}")
                 params.append(estimate_tokens(content))
                 idx += 1
@@ -1094,6 +1115,28 @@ async def upsert_by_topic(
                     sets.append(f"embed_composition_version = ${idx}")
                     params.append(EMBED_COMPOSITION_VERSION)
                     idx += 1
+                else:
+                    # No fresh embedding: keep the stored vector only when this
+                    # UPDATE leaves content and the ordered topic unchanged, so
+                    # the vector still matches embed_text_for_memory for the
+                    # row. Otherwise NULL it — a stale vector is worse than a
+                    # missing one, and the NULL-vector re-embed backfill
+                    # (reembed_table) re-embeds `embedding IS NULL` rows from
+                    # the canonical composition. The CASE evaluates against the
+                    # row's values at UPDATE time, so preserve-vs-null is
+                    # atomic with the write (no read-then-write race).
+                    # embed_composition_version stays as-is: the stamp
+                    # describes the content+topic composition (inserts without
+                    # a vector carry it too); NULL vectors are discovered via
+                    # `embedding IS NULL`, not via the version stamp.
+                    sets.append(
+                        f"embedding = CASE WHEN content = ${idx} "
+                        f"AND topic = ${idx + 1}::text[] "
+                        "THEN embedding ELSE NULL END"
+                    )
+                    params.append(content)
+                    params.append(topic)
+                    idx += 2
 
                 set_clause = ", ".join(sets)
                 params.append(existing["id"])
