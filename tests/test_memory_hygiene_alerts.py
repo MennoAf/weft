@@ -23,6 +23,7 @@ _MEMORY_COUNT_THRESHOLD = _cfg.memory_count_threshold
 _STALE_DECISION_CONFIDENCE = _cfg.stale_decision_confidence
 _STALE_DECISION_DAYS = _cfg.stale_decision_days
 from weft.models import AlertType, MemoryType
+from weft.consolidation import consolidation_schedule_key
 from weft.store import store_memory, set_metadata
 
 
@@ -131,8 +132,9 @@ class TestConsolidationOverdue:
         # Insert enough memories so we don't hit the "too few" guard
         await _insert_memories(pool, 60)
         overdue = datetime.now(timezone.utc) - timedelta(hours=_CONSOLIDATION_OVERDUE_HOURS + 1)
-        await set_metadata(pool, "last_consolidation_run", {
+        await set_metadata(pool, consolidation_schedule_key("hygiene-owner"), {
             "ran_at": overdue.isoformat(),
+            "finished_at": overdue.isoformat(),
             "status": "completed",
         })
         result = await check_consolidation_overdue(pool)
@@ -142,8 +144,9 @@ class TestConsolidationOverdue:
     @pytest.mark.asyncio
     async def test_no_alert_when_recent(self, pool):
         recent = datetime.now(timezone.utc) - timedelta(hours=1)
-        await set_metadata(pool, "last_consolidation_run", {
+        await set_metadata(pool, consolidation_schedule_key("hygiene-owner"), {
             "ran_at": recent.isoformat(),
+            "finished_at": recent.isoformat(),
             "status": "completed",
         })
         result = await check_consolidation_overdue(pool)

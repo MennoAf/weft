@@ -263,24 +263,21 @@ async def _evaluate_hygiene(pool: asyncpg.Pool) -> list[dict[str, Any]]:
 
     # 2. Consolidation overdue
     try:
-        from weft.store import get_metadata
+        from weft.consolidation import latest_consolidation_finished_at
 
-        meta = await get_metadata(pool, "last_consolidation_run")
+        last_run = await latest_consolidation_finished_at(pool)
         is_overdue = False
         hours_since = None
 
-        if meta is None:
+        if last_run is None:
             count = await get_db(pool).fetchval(
                 "SELECT count(*) FROM memories WHERE status = 'active'"
             )
             if count >= 50:
                 is_overdue = True
         else:
-            ran_at = meta.get("ran_at")
-            if ran_at:
-                last_run = datetime.fromisoformat(ran_at)
-                hours_since = (now - last_run).total_seconds() / 3600
-                is_overdue = hours_since >= cfg.consolidation_overdue_hours
+            hours_since = (now - last_run).total_seconds() / 3600
+            is_overdue = hours_since >= cfg.consolidation_overdue_hours
 
         if is_overdue:
             msg = (

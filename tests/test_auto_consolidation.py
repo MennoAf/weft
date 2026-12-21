@@ -13,6 +13,7 @@ import pytest
 from weft.consolidation import (
     consolidate,
     consolidate_if_due,
+    consolidation_schedule_key,
     record_consolidation_run,
     should_consolidate,
 )
@@ -43,46 +44,58 @@ async def test_metadata_upsert(pool):
 # --- should_consolidate ---
 
 
+async def _seed_schedule(pool, user_id: str, status: str, minutes_ago: float) -> None:
+    """Write one owner's schedule record with a backdated finish time."""
+    finished_at = (datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)).isoformat()
+    await set_metadata(pool, consolidation_schedule_key(user_id), {
+        "status": status,
+        "started_at": finished_at,
+        "finished_at": finished_at,
+        "ran_at": finished_at,
+        "memories_processed": 0,
+    })
+
+
 async def test_should_consolidate_never_run(pool):
     """Returns True when no consolidation has ever run."""
-    assert await should_consolidate(pool) is True
+    assert await should_consolidate(pool, user_id="gate-owner") is True
 
 
 async def test_should_consolidate_stale(pool):
-    """Returns True when last run was >24h ago."""
-    stale_time = (datetime.now(timezone.utc) - timedelta(hours=25)).isoformat()
-    await set_metadata(pool, "last_consolidation_run", {"ran_at": stale_time})
-    assert await should_consolidate(pool) is True
+    """Returns True when last completed run was >24h ago."""
+    await _seed_schedule(pool, "gate-owner", "completed", minutes_ago=25 * 60)
+    assert await should_consolidate(pool, user_id="gate-owner") is True
 
 
 async def test_should_consolidate_recent(pool):
-    """Returns False when last run was <24h ago."""
-    recent_time = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    await set_metadata(pool, "last_consolidation_run", {"ran_at": recent_time})
-    assert await should_consolidate(pool) is False
+    """Returns False when last completed run was <24h ago."""
+    await _seed_schedule(pool, "gate-owner", "completed", minutes_ago=60)
+    assert await should_consolidate(pool, user_id="gate-owner") is False
 
 
 async def test_should_consolidate_custom_interval(pool):
     """Respects custom interval_hours."""
     # 2 hours ago — should be due with 1h interval, not due with 4h interval
-    two_hours_ago = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
-    await set_metadata(pool, "last_consolidation_run", {"ran_at": two_hours_ago})
+    await _seed_schedule(pool, "gate-owner", "completed", minutes_ago=120)
 
-    assert await should_consolidate(pool, interval_hours=1) is True
-    assert await should_consolidate(pool, interval_hours=4) is False
+    assert await should_consolidate(pool, user_id="gate-owner", interval_hours=1) is True
+    assert await should_consolidate(pool, user_id="gate-owner", interval_hours=4) is False
 
 
 # --- record_consolidation_run ---
 
 
 async def test_record_consolidation_run(pool):
-    """Records consolidation metadata with timestamp and status."""
-    await record_consolidation_run(pool, memories_processed=42, status="completed")
-    meta = await get_metadata(pool, "last_consolidation_run")
+    """Records a per-owner schedule record with timestamps and status."""
+    await record_consolidation_run(
+        pool, memories_processed=42, status="completed", user_id="gate-owner",
+    )
+    meta = await get_metadata(pool, consolidation_schedule_key("gate-owner"))
     assert meta is not None
     assert meta["status"] == "completed"
     assert meta["memories_processed"] == 42
     assert "ran_at" in meta
+    assert "finished_at" in meta
 
 
 # --- consolidate_if_due ---
@@ -90,22 +103,24 @@ async def test_record_consolidation_run(pool):
 
 async def test_consolidate_if_due_runs_when_due(pool):
     """consolidate_if_due runs consolidation when it's due."""
-    # Ensure no previous metadata from other tests
-    await pool.execute("DELETE FROM weft_metadata WHERE key = 'last_consolidation_run'")
+    # Ensure no previous schedule record from other tests
+    await pool.execute(
+        "DELETE FROM weft_metadata WHERE key = $1",
+        consolidation_schedule_key("sched-owner"),
+    )
 
-    result = await consolidate_if_due(pool)
+    result = await consolidate_if_due(pool, user_id="sched-owner")
     assert result["ran"] is True, f"Expected consolidation to run: {result}"
 
     # Should now be recorded as recently run
-    assert await should_consolidate(pool) is False
+    assert await should_consolidate(pool, user_id="sched-owner") is False
 
 
 async def test_consolidate_if_due_skips_when_recent(pool):
     """consolidate_if_due skips when consolidation ran recently."""
-    recent_time = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
-    await set_metadata(pool, "last_consolidation_run", {"ran_at": recent_time})
+    await _seed_schedule(pool, "sched-owner", "completed", minutes_ago=60)
 
-    result = await consolidate_if_due(pool)
+    result = await consolidate_if_due(pool, user_id="sched-owner")
     assert result["ran"] is False
     assert "recently" in result["skipped_reason"]
 
@@ -113,10 +128,14 @@ async def test_consolidate_if_due_skips_when_recent(pool):
 # --- Primer integration (fire-and-forget) ---
 
 
-async def test_primer_triggers_auto_consolidation(pool):
+async def test_primer_triggers_auto_consolidation(pool, monkeypatch):
     """weft_prime fires auto-consolidation as a background task."""
     import asyncio
     from unittest.mock import AsyncMock, MagicMock
+
+    # The background task resolves its schedule owner from the ambient
+    # identity; pin it so the test reads the same key the task writes.
+    monkeypatch.setenv("WEFT_USER_ID", "primer-owner")
 
     from weft.cache import NullCache
     from weft.config import WeftConfig
@@ -145,8 +164,8 @@ async def test_primer_triggers_auto_consolidation(pool):
     # Give the background task a moment to run
     await asyncio.sleep(0.5)
 
-    # Check that consolidation ran (metadata should be set)
-    meta = await get_metadata(pool, "last_consolidation_run")
+    # Check that consolidation ran (the owner's schedule should show it)
+    meta = await get_metadata(pool, consolidation_schedule_key("primer-owner"))
     assert meta is not None
     assert meta["status"] == "completed"
 
@@ -158,23 +177,26 @@ async def test_concurrent_consolidation_runs_once(pool):
     """Two concurrent consolidate_if_due() calls result in only one actual run.
 
     The advisory lock in consolidate() prevents double execution. The
-    optimistic metadata write in consolidate_if_due() further blocks
-    the second caller at the should_consolidate check.
+    run-start marker in consolidate_if_due() further blocks the second
+    caller at the schedule check.
     """
     # Ensure consolidation is due
-    await pool.execute("DELETE FROM weft_metadata WHERE key = 'last_consolidation_run'")
+    await pool.execute(
+        "DELETE FROM weft_metadata WHERE key = $1",
+        consolidation_schedule_key("conc-owner"),
+    )
 
     # Fire two concurrent calls
     results = await asyncio.gather(
-        consolidate_if_due(pool),
-        consolidate_if_due(pool),
+        consolidate_if_due(pool, user_id="conc-owner"),
+        consolidate_if_due(pool, user_id="conc-owner"),
     )
 
     # At most one should have actually run (the other skips or sees recent metadata)
     ran_count = sum(1 for r in results if r.get("ran"))
     assert ran_count >= 1  # at least one ran
-    # After both complete, consolidation is marked as recent
-    assert await should_consolidate(pool) is False
+    # After both complete, consolidation is marked as recent (or backed off)
+    assert await should_consolidate(pool, user_id="conc-owner") is False
 
 
 async def test_advisory_lock_prevents_concurrent_consolidate(pool):

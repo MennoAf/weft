@@ -590,9 +590,22 @@ def auto_consolidate(dry_run: bool, force: bool):
 
             if force:
                 await record_consolidation_run(pool, status="running")
-                report = await consolidate(pool)
+                try:
+                    report = await consolidate(pool)
+                except Exception:
+                    await record_consolidation_run(pool, status="failed")
+                    raise
                 processed = len(report.decayed) + len(report.duplicates_merged) + len(report.contradictions_flagged)
-                await record_consolidation_run(pool, memories_processed=processed, status="completed")
+                if getattr(report, "skipped", False):
+                    # Another process held the advisory lock: nothing ran,
+                    # so defer by the retry backoff instead of falsely
+                    # resetting the schedule.
+                    forced_status = "lock_skipped"
+                elif report.errors:
+                    forced_status = "partial"
+                else:
+                    forced_status = "completed"
+                await record_consolidation_run(pool, memories_processed=processed, status=forced_status)
                 return {
                     "ran": True, "forced": True,
                     "decayed": len(report.decayed),
