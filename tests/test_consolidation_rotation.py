@@ -271,7 +271,8 @@ class TestDuplicatesPreviewThenApply:
         await _clear_scan_cursors(pool)
         provider = get_provider("fastembed")
         dup_a_content = "Redis is used for caching in Weft"
-        dup_b_content = "Redis is used for caching in Weft system"
+        # Byte-identical content since #19: only exact duplicates merge.
+        dup_b_content = dup_a_content
         emb_a = await provider.embed(dup_a_content)
         emb_b = await provider.embed(dup_b_content)
         cursor_key = _scheduled_dedup_cursor_key()
@@ -317,7 +318,8 @@ class TestDuplicatesPreviewThenApply:
         await _clear_scan_cursors(pool)
         provider = get_provider("fastembed")
         dup_a_content = "Redis is used for caching in Weft"
-        dup_b_content = "Redis is used for caching in Weft system"
+        # Byte-identical content since #19: only exact duplicates merge.
+        dup_b_content = dup_a_content
         emb_a = await provider.embed(dup_a_content)
         emb_b = await provider.embed(dup_b_content)
         cursor_key = _scheduled_dedup_cursor_key()
@@ -388,7 +390,8 @@ class TestDuplicatesRotation:
         provider = get_provider("fastembed")
 
         dup_a_content = "Redis is used for caching in Weft"
-        dup_b_content = "Redis is used for caching in Weft system"
+        # Byte-identical content since #19: only exact duplicates merge.
+        dup_b_content = dup_a_content
         emb_a = await provider.embed(dup_a_content)
         emb_b = await provider.embed(dup_b_content)
 
@@ -441,7 +444,8 @@ class TestDuplicatesRotation:
         provider = get_provider("fastembed")
 
         dup_a_content = "Redis is used for caching in Weft"
-        dup_b_content = "Redis is used for caching in Weft system"
+        # Byte-identical content since #19: only exact duplicates merge.
+        dup_b_content = dup_a_content
         emb_a = await provider.embed(dup_a_content)
         emb_b = await provider.embed(dup_b_content)
 
@@ -475,7 +479,7 @@ class TestDuplicatesRotation:
         cursor_key = _scheduled_dedup_cursor_key()
 
         emb_one = await provider.embed("Redis is used for caching in Weft")
-        emb_two = await provider.embed("Redis is used for caching in Weft system")
+        emb_two = await provider.embed("Redis is used for caching in Weft")
         filler = await _store_fact(
             pool, "The Eiffel Tower stands in Paris France",
             created_at=_staggered(days_ago=8), updated_at=_staggered(days_ago=8),
@@ -485,7 +489,7 @@ class TestDuplicatesRotation:
             created_at=_staggered(days_ago=7), updated_at=_staggered(days_ago=7),
         )
         dup_b = await _store_fact(
-            pool, "Redis is used for caching in Weft system", confidence=0.5,
+            pool, "Redis is used for caching in Weft", confidence=0.5,
             created_at=_staggered(days_ago=6), updated_at=_staggered(days_ago=6),
             embedding=emb_two,
         )
@@ -908,7 +912,8 @@ class TestScheduledNoIdentity:
         cursor_key = _scheduled_dedup_cursor_key()
 
         dup_a_content = "Redis is used for caching in Weft"
-        dup_b_content = "Redis is used for caching in Weft system"
+        # Byte-identical content since #19: only exact duplicates merge.
+        dup_b_content = dup_a_content
         emb_a = await provider.embed(dup_a_content)
         emb_b = await provider.embed(dup_b_content)
         # created_at order: the pair occupies page 1, fillers pages 2+.

@@ -285,36 +285,35 @@ class TestRunDecay:
 class TestFindDuplicates:
     """Integration tests for find_duplicates() with real embeddings."""
 
-    async def test_find_duplicates_merges_similar(self, pool):
-        """Two memories with nearly identical content should be merged."""
+    async def test_find_duplicates_merges_exact_duplicates(self, pool):
+        """Two memories with byte-identical content should be merged."""
         provider = get_provider("fastembed")
 
-        # Use paraphrased content that embeds very similarly
-        content_a = "pgvector uses cosine distance to measure vector similarity"
-        content_b = "pgvector uses cosine distance for vector similarity measurement"
-
-        emb_a = await provider.embed(content_a)
-        emb_b = await provider.embed(content_b)
+        # Exact duplicates only since #19: a paraphrase with distinct facts
+        # is deliberately left alone, so the positive fixture must be
+        # byte-identical content.
+        content = "pgvector uses cosine distance to measure vector similarity"
+        emb = await provider.embed(content)
 
         mem_a = await store_memory(
             pool,
             MemoryCreate(
                 type=MemoryType.fact,
-                content=content_a,
+                content=content,
                 confidence=0.8,
                 topic=["pgvector"],
             ),
-            embedding=emb_a,
+            embedding=emb,
         )
         mem_b = await store_memory(
             pool,
             MemoryCreate(
                 type=MemoryType.fact,
-                content=content_b,
+                content=content,
                 confidence=0.6,
                 topic=["pgvector"],
             ),
-            embedding=emb_b,
+            embedding=emb,
         )
 
         # find_duplicates reads embeddings from DB, no provider arg
@@ -340,8 +339,9 @@ class TestFindDuplicates:
         """The memory with higher confidence should be kept."""
         provider = get_provider("fastembed")
 
+        # Exact duplicates: confidence decides the survivor, not content.
         content_a = "Redis is used for caching in Weft"
-        content_b = "Redis is used for caching in Weft system"
+        content_b = content_a
 
         emb_a = await provider.embed(content_a)
         emb_b = await provider.embed(content_b)
@@ -369,11 +369,12 @@ class TestFindDuplicates:
 
         merged = await find_duplicates(pool, threshold=0.85)
 
-        if len(merged) > 0:
-            # The higher-confidence memory (mem_a, 0.9) should be kept
-            kept_id, archived_id = merged[0]
-            assert kept_id == mem_a.id
-            assert archived_id == mem_b.id
+        # Exact duplicates merge deterministically: the higher-confidence
+        # memory (mem_a, 0.9) is kept and mem_b archived.
+        assert len(merged) == 1
+        kept_id, archived_id = merged[0]
+        assert kept_id == mem_a.id
+        assert archived_id == mem_b.id
 
     async def test_find_duplicates_ignores_different(self, pool):
         """Two very different memories should not be merged."""
@@ -1015,9 +1016,10 @@ class TestConsolidate:
             stale.id,
         )
 
-        # 2. Two near-duplicate memories
+        # 2. Two exact-duplicate memories (byte-identical content: since #19
+        # near-duplicates are deliberately not merged)
         dup_content_a = "asyncpg is the Postgres driver for Python async"
-        dup_content_b = "asyncpg is the Postgres driver for async Python"
+        dup_content_b = dup_content_a
         await store_memory(
             pool,
             MemoryCreate(
