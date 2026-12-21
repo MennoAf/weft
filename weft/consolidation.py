@@ -2,7 +2,9 @@
 
 Subsystems:
 1. Decay scoring: archive stale, low-value memories
-2. Near-duplicate detection: merge memories with embedding similarity > 0.95
+2. Duplicate archival: archive byte-identical pairs surfaced by embedding
+   similarity above the threshold (near-duplicates are left active — their
+   distinct dates, numbers, or qualifiers are unique facts, not noise)
 3. Contradiction detection: flag memories with conflicting content
 4. Orchestrator: run all subsystems and produce a ConsolidationReport
 """
@@ -531,7 +533,159 @@ async def _advance_scan_cursor(
     await _save_scan_cursor(pool, cursor_key, next_cursor)
 
 
-# --- Near-Duplicate Detection ---
+def _duplicate_scope_compatible(a: Memory, b: Memory) -> bool:
+    """True when a duplicate pair shares the same project/agent/workspace scope.
+
+    Archiving one member hands active recall of the fact entirely to the
+    surviving member, so any scope difference would silently narrow or shift
+    who can still see it — even when the caller happens to see both rows.
+    Exact equality per axis is deliberately stricter than caller visibility.
+    Owner equality is enforced separately (the owner-filtered scan and
+    similarity search, plus the write-time recheck, because Memory carries
+    no user_id).
+    """
+    return (
+        a.project_id == b.project_id
+        and a.agent_id == b.agent_id
+        and a.workspace_id == b.workspace_id
+    )
+
+
+async def _recheck_duplicate_pair(
+    conn: asyncpg.Connection, *, first_id: str, second_id: str,
+) -> tuple[str | None, dict[str, asyncpg.Record]]:
+    """Re-verify a decided duplicate pair under row locks, just before writing.
+
+    The pairing decision came from a scan snapshot; a concurrent revise,
+    archive, or delete may have changed either row since. Both rows are
+    locked (id order, so concurrent passes cannot deadlock) and re-read:
+    the merge may proceed only while both rows are still active,
+    byte-identical in content, and equally visible. Returns
+    ``(None, rows)`` to proceed — ``rows`` maps id to the locked row — or
+    ``(reason, {})`` when the merge must abort.
+    """
+    rows = await conn.fetch(
+        "SELECT id, content, status, pinned, confidence, updated_at, user_id,"
+        " project_id, agent_id, workspace_id FROM memories"
+        " WHERE id = ANY($1::text[]) ORDER BY id FOR UPDATE",
+        [first_id, second_id],
+    )
+    if len(rows) != 2:
+        return "a pair member vanished", {}
+    by_id = {row["id"]: row for row in rows}
+    active = MemoryStatus.active.value
+    if (
+        by_id[first_id]["status"] != active
+        or by_id[second_id]["status"] != active
+    ):
+        return "a pair member is no longer active", {}
+    if by_id[first_id]["content"] != by_id[second_id]["content"]:
+        return "contents no longer identical (concurrent edit)", {}
+    for axis in ("user_id", "project_id", "agent_id", "workspace_id"):
+        if by_id[first_id][axis] != by_id[second_id][axis]:
+            return f"visibility differs on {axis}", {}
+    return None, by_id
+
+
+def _duplicate_direction(
+    first: asyncpg.Record, second: asyncpg.Record,
+) -> tuple[str, str] | None:
+    """Pick (keep_id, archive_id) from two locked duplicate rows.
+
+    Mirrors the decision-time rule — pinned wins, then higher confidence,
+    then more recently updated — but from the fresh locked state, so a
+    concurrent pin or confidence edit re-targets the survivor instead of
+    trusting the scan snapshot. Two pinned duplicates are not merged:
+    returns None.
+    """
+    if first["pinned"] and second["pinned"]:
+        return None
+    if first["pinned"] != second["pinned"]:
+        keep_row, archive_row = (
+            (first, second) if first["pinned"] else (second, first)
+        )
+    elif first["confidence"] > second["confidence"] or (
+        first["confidence"] == second["confidence"]
+        and first["updated_at"] >= second["updated_at"]
+    ):
+        keep_row, archive_row = first, second
+    else:
+        keep_row, archive_row = second, first
+    return keep_row["id"], archive_row["id"]
+
+
+async def _commit_duplicate_merge(
+    conn: asyncpg.Connection,
+    *,
+    first_id: str,
+    second_id: str,
+    uid: str | None,
+) -> tuple[str, str] | None:
+    """Archive one re-verified duplicate and record the supersedes relationship.
+
+    One transaction: the write-time recheck, the survivor re-derivation, the
+    archive UPDATE, and the relationship INSERT commit or roll back together.
+    Archiving — never deleting — keeps the archived row itself intact so the
+    supersedes relationship preserves discoverability of what was merged.
+    Returns the committed (keep_id, archive_id), or None and writes nothing
+    when the recheck aborts the merge, the survivor cannot be determined
+    (both rows pinned), or the archive UPDATE's owner guard matches no row.
+    """
+    async with conn.transaction():
+        reason, rows = await _recheck_duplicate_pair(
+            conn, first_id=first_id, second_id=second_id,
+        )
+        if reason is not None:
+            logger.info(
+                "Duplicate merge aborted at write (%s / %s): %s",
+                first_id, second_id, reason,
+            )
+            return None
+        direction = _duplicate_direction(rows[first_id], rows[second_id])
+        if direction is None:
+            logger.info(
+                "Duplicate merge aborted at write (%s / %s):"
+                " both rows are pinned",
+                first_id, second_id,
+            )
+            return None
+        keep_id, archive_id = direction
+        if uid is not None:
+            archived = await conn.fetchval(
+                "UPDATE memories SET status = $1, updated_at = now()"
+                " WHERE id = $2 AND (user_id = $3 OR user_id = $4)"
+                " RETURNING id",
+                MemoryStatus.archived.value,
+                archive_id,
+                uid,
+                SYSTEM_GLOBAL_USER_ID,
+            )
+        else:
+            archived = await conn.fetchval(
+                "UPDATE memories SET status = $1, updated_at = now()"
+                " WHERE id = $2 RETURNING id",
+                MemoryStatus.archived.value,
+                archive_id,
+            )
+        if archived is None:
+            # The owner guard matched no row: nothing was archived, so no
+            # relationship either.
+            return None
+        await conn.execute(
+            """
+            INSERT INTO memory_relationships
+                (source_id, target_id, relation, created_at, user_id)
+            VALUES ($1, $2, $3, now(), nullif(current_setting('app.user_id', true), ''))
+            ON CONFLICT (source_id, target_id, relation) DO NOTHING
+            """,
+            keep_id,
+            archive_id,
+            RelationType.supersedes.value,
+        )
+        return keep_id, archive_id
+
+
+# --- Duplicate Archival (conservative: exact content + same scope only) ---
 
 
 async def _find_duplicates(
@@ -540,11 +694,25 @@ async def _find_duplicates(
     threshold: float = 0.95,
     dry_run: bool = False,
 ) -> list[tuple[str, str]]:
-    """Find and merge near-duplicate memories.
+    """Find and archive exact-duplicate memories conservatively.
 
-    For each pair with similarity > threshold, keep the one with higher
-    confidence (or more recent), archive the other, and create a
-    supersedes relationship.
+    Embedding similarity is only a candidate filter: a pair above
+    ``threshold`` is merged only when both rows carry byte-identical
+    content — no normalization, so near-duplicates with distinct dates,
+    numbers, or qualifiers are left active with every unique fact intact —
+    and match on every visibility axis. The project, agent, and workspace
+    axes must be exactly equal on the pair; the owner axis is enforced by
+    the owner-filtered scan and similarity search plus a write-time
+    equality recheck.
+
+    For a qualifying pair the higher-confidence row is kept (on a
+    confidence tie, the more recent; pinned always wins), the other is
+    archived — never deleted — and a supersedes relationship keeps the
+    archived row discoverable. Just before the write, both rows are
+    re-read under row locks: a concurrent revise, pin, archive, or delete
+    between the scan snapshot and the write aborts that pair's merge or
+    re-targets the survivor from the fresh locked state, instead of
+    archiving a unique fact away.
 
     Anchors come from a rotating window of up to ``_DEDUP_SCAN_WINDOW`` rows
     per call (owner-scoped keyset cursor persisted in weft_metadata), so
@@ -616,6 +784,28 @@ async def _find_duplicates(
                 else:
                     keep, archive = other, mem
 
+                # Conservative duplicate policy: a similarity hit is only a
+                # candidate. Archiving is destructive, and pairs above the
+                # threshold routinely carry unique facts — distinct dates,
+                # numbers, qualifiers. Only byte-identical content in the
+                # same project/agent/workspace scope qualifies as a true
+                # duplicate; everything else stays active for review.
+                if mem.content != other.content:
+                    logger.debug(
+                        "Skipped near-duplicate pair %s/%s: contents differ"
+                        " (sim=%.3f)", mem.id, other.id, result.similarity,
+                    )
+                    continue
+                if not _duplicate_scope_compatible(mem, other):
+                    logger.debug(
+                        "Skipped duplicate pair %s/%s: visibility scopes differ",
+                        mem.id, other.id,
+                    )
+                    continue
+
+                # Snapshot direction: advisory only in dry-run; the committed
+                # merge re-derives the survivor from the locked rows.
+                keep_id, archive_id = keep.id, archive.id
                 if not dry_run and identity_refusal is None:
                     try:
                         await _require_relationship_identity(pool, "duplicate")
@@ -629,38 +819,21 @@ async def _find_duplicates(
                 if not dry_run and identity_refusal is None:
                     uid = current_user_id.get(None)
                     async with acquire(pool) as conn:
-                        async with conn.transaction():
-                            await conn.execute(
-                                """
-                                INSERT INTO memory_relationships
-                                    (source_id, target_id, relation, created_at, user_id)
-                                VALUES ($1, $2, $3, now(), nullif(current_setting('app.user_id', true), ''))
-                                ON CONFLICT (source_id, target_id, relation) DO NOTHING
-                                """,
-                                keep.id,
-                                archive.id,
-                                RelationType.supersedes.value,
-                            )
-                            if uid is not None:
-                                await conn.execute(
-                                    "UPDATE memories SET status = $1, updated_at = now()"
-                                    " WHERE id = $2 AND (user_id = $3 OR user_id = '__system_global_zathras__')",
-                                    MemoryStatus.archived.value,
-                                    archive.id,
-                                    uid,
-                                )
-                            else:
-                                await conn.execute(
-                                    "UPDATE memories SET status = $1, updated_at = now() WHERE id = $2",
-                                    MemoryStatus.archived.value,
-                                    archive.id,
-                                )
+                        committed = await _commit_duplicate_merge(
+                            conn, first_id=keep.id, second_id=archive.id, uid=uid,
+                        )
+                    if committed is None:
+                        continue
+                    # The committed direction is re-derived from the locked
+                    # rows, so a concurrent pin or confidence edit that
+                    # re-targeted the survivor is what gets reported.
+                    keep_id, archive_id = committed
 
-                merged.append((keep.id, archive.id))
-                seen_archived.add(archive.id)
+                merged.append((keep_id, archive_id))
+                seen_archived.add(archive_id)
                 logger.debug(
                     "Merged duplicate: kept %s, archived %s (sim=%.3f)",
-                    keep.id, archive.id, result.similarity,
+                    keep_id, archive_id, result.similarity,
                 )
 
     if not dry_run:
@@ -687,7 +860,11 @@ async def find_duplicates(
     threshold: float = 0.95,
     dry_run: bool = False,
 ) -> list[tuple[str, str]]:
-    """Find and merge near-duplicate memories in the caller's identity scope."""
+    """Archive exact-duplicate memories in the caller's identity scope.
+
+    Conservative policy: only byte-identical pairs in the same visibility
+    scope are merged; near-duplicates above the threshold stay active.
+    """
     async with acquire(pool):
         return await _find_duplicates(pool, threshold=threshold, dry_run=dry_run)
 

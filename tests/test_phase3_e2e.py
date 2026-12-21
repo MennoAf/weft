@@ -162,8 +162,7 @@ async def test_decay_archives_stale_preserves_immortals(pool, provider):
 
 
 async def test_near_duplicates_merged(pool, provider):
-    """Two memories with nearly identical content should be merged:
-    the lower-confidence one archived, supersedes relationship created."""
+    """Archive the lower-confidence exact copy, but keep the paraphrase active."""
     content_a = "FastEmbed generates embeddings locally using ONNX runtime"
     content_b = "FastEmbed generates local embeddings using the ONNX runtime"
 
@@ -188,15 +187,22 @@ async def test_near_duplicates_merged(pool, provider):
         embedding=await provider.embed(content_b),
     )
 
+    exact_copy = await store_memory(
+        pool,
+        MemoryCreate(
+            type=MemoryType.fact,
+            content=content_a,
+            confidence=0.5,
+            topic=["embeddings"],
+        ),
+        embedding=await provider.embed(content_a),
+    )
     config = ConsolidationConfig(duplicate_threshold=0.85)
     report = await consolidate(pool, config=config)
 
-    # At least one pair should be merged
-    assert len(report.duplicates_merged) >= 1
-
-    # The lower confidence memory should be archived
-    archived_ids = [pair[1] for pair in report.duplicates_merged]
-    assert mem_b.id in archived_ids
+    assert report.duplicates_merged == [(mem_a.id, exact_copy.id)]
+    assert (await get_memory(pool, exact_copy.id)).status == MemoryStatus.archived
+    assert (await get_memory(pool, mem_b.id)).status == MemoryStatus.active
 
     # Verify supersedes relationship
     kept_id = report.duplicates_merged[0][0]

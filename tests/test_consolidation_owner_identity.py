@@ -60,7 +60,8 @@ async def _seed_owner_pair(pool: asyncpg.Pool, user_id: str):
 
     provider = get_provider("fastembed")
     duplicate_a = "pgvector uses cosine distance to measure vector similarity"
-    duplicate_b = "pgvector uses cosine distance for vector similarity measurement"
+    # Byte-identical content since #19: only exact duplicates merge.
+    duplicate_b = duplicate_a
     contradiction_a = "pgvector supports HNSW indexing"
     contradiction_b = "pgvector does not support HNSW indexing"
 
