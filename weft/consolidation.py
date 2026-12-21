@@ -11,8 +11,10 @@ Subsystems:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import AsyncIterator, Awaitable, Callable, TypeVar
@@ -1212,6 +1214,7 @@ async def consolidate(
     *,
     config: ConsolidationConfig | None = None,
     dry_run: bool = False,
+    include_global_maintenance: bool = True,
 ) -> ConsolidationReport:
     """Run the full consolidation pipeline.
 
@@ -1222,7 +1225,11 @@ async def consolidate(
     slice, so older memories are covered across successive non-dry-run
     runs. ``dry_run=True`` previews the next live windows and writes no
     sweep progress. Uses a Postgres advisory lock to prevent concurrent
-    runs. Returns a ConsolidationReport summarizing all actions taken.
+    runs. ``include_global_maintenance=False`` skips the two deployment-global
+    sub-passes (aggregation replay, access-log pruning) — used by the
+    auto-scheduler, which gates them on their own global schedule instead of
+    re-running them on every owner's pass. Returns a ConsolidationReport
+    summarizing all actions taken.
     """
     cfg = config or ConsolidationConfig()
     report = ConsolidationReport()
@@ -1287,7 +1294,10 @@ async def consolidate(
             # Aggregation replay may hold a network wait for minutes. Never hold
             # an owner-bound _current_conn across it; replay's own sentinel
             # acquire() must get a fresh connection for its system reads.
-            if not dry_run:
+            # Replay is deployment-global (system sentinel reads, per-row user
+            # writes) — the scheduler gates it on the global-maintenance
+            # schedule, not on each owner's pass.
+            if not dry_run and include_global_maintenance:
                 try:
                     from weft.replay_executor import run_replay_executor_batch
 
@@ -1304,14 +1314,17 @@ async def consolidate(
 
     # Pruning runs outside the advisory lock — it's independent of
     # decay/dedup/contradiction and is idempotent if two runs race.
-    try:
-        from weft.session_tracking import prune_old_access_logs
+    # Like replay, it is deployment-global (raw pool connection, no identity
+    # GUC) and follows the same global-maintenance gate.
+    if include_global_maintenance:
+        try:
+            from weft.session_tracking import prune_old_access_logs
 
-        if not dry_run:
-            report.access_logs_pruned = await prune_old_access_logs(pool)
-    except Exception as e:
-        report.errors.append(f"Access log pruning failed: {e}")
-        logger.warning("Access log pruning failed: %s", e)
+            if not dry_run:
+                report.access_logs_pruned = await prune_old_access_logs(pool)
+        except Exception as e:
+            report.errors.append(f"Access log pruning failed: {e}")
+            logger.warning("Access log pruning failed: %s", e)
 
     logger.info(
         "Consolidation complete: %d decayed, %d merged, %d contradictions, "
@@ -1707,43 +1720,397 @@ async def check_contradictions_on_store(
 
 # --- Auto-consolidation scheduling ---
 
-_META_KEY = "last_consolidation_run"
+# Per-owner schedule gate. ``weft_metadata`` is service-visible (migration 23
+# gives it a permissive policy), so each owner's schedule is isolated by
+# embedding the owner identity in the key — the same convention as
+# _scan_cursor_key. The pre-2026-12 global ``last_consolidation_run`` key is
+# no longer read or written; the first post-upgrade trigger simply runs once
+# (due by default), which is harmless.
+#
+# Claim protocol (atomic due-check + claim): the gate decision and the
+# run-start marker are written inside ONE short transaction that takes the
+# metadata row lock (SELECT ... FOR UPDATE, guarded by a placeholder INSERT
+# so first-ever claims serialize too). A second concurrent claimer blocks on
+# the row lock, then re-checks due-ness against the committed state — the
+# recheck — and is refused with "another consolidation is running". Exactly
+# one claim wins a due window, so the racing-skip path can never write at
+# all, and a successful owner's cooldown cannot be overwritten by a skip.
+# Transactions are 2-3 statements on a dedicated raw pool connection
+# (deliberately NOT the identity-bound acquire() session) and are released
+# before the pass itself runs, so no connection is held across consolidation
+# work and the pool cannot starve.
+#
+# Terminal ownership: each claim stamps an attempt_id into the running
+# marker; the attempt's outcome is recorded with a conditional UPDATE that
+# matches that attempt_id, so only the owning attempt can terminalize the
+# slot — a foreign or overwritten marker is left untouched and self-heals
+# via stale-takeover.
+#
+# Global maintenance separation: of the four sub-passes, decay / duplicate
+# detection / contradiction detection run through acquire() under the
+# ambient owner identity (RLS-scoped — owner work), while aggregation
+# replay (reads under the SYSTEM_GLOBAL_USER_ID sentinel, writes under each
+# replay row's own user) and access-log pruning (raw pool connection, no
+# identity GUC) are deployment-global. Global maintenance therefore has its
+# own single schedule gate and rides along with an owner's pass only when
+# that gate is due — it is not re-run on every owner's pass.
+_SCHEDULE_KEY_PREFIX = "consolidation_schedule"
 _DEFAULT_INTERVAL_HOURS = 24
+
+# Single deployment-wide gate for the actually-global sub-passes (replay +
+# pruning). Deliberately outside the ``consolidation_schedule.`` prefix so
+# owner-schedule scans never pick it up.
+_GLOBAL_MAINTENANCE_KEY = "consolidation_global_maintenance"
+
+# Error prefixes consolidate() appends for the two global subsystems; the
+# scheduler uses them to attribute global outcomes without re-running.
+_GLOBAL_ERROR_PREFIXES = (
+    "Aggregation replay failed:",
+    "Access log pruning failed:",
+)
+
+# Schedule gate statuses. A completed run suppresses the next attempt for
+# the full interval. Every other terminal outcome only defers the next
+# attempt by the retry backoff, so a crashed, partial, or lock-contended
+# pass retries soon without spinning on every trigger.
+RUN_STATUS_RUNNING = "running"
+RUN_STATUS_COMPLETED = "completed"
+RUN_STATUS_FAILED = "failed"
+RUN_STATUS_PARTIAL = "partial"
+RUN_STATUS_LOCK_SKIPPED = "lock_skipped"
+_RETRY_BACKOFF_STATUSES = frozenset({
+    RUN_STATUS_FAILED,
+    RUN_STATUS_PARTIAL,
+    RUN_STATUS_LOCK_SKIPPED,
+})
+_RETRY_BACKOFF_MINUTES = 60
+
+# A run-start marker older than this belongs to a process that died mid-run:
+# the next attempt takes over instead of waiting on a run that never
+# finishes.
+_RUN_START_STALE_MINUTES = 30
+
+
+def consolidation_schedule_key(user_id: str) -> str:
+    """Owner-namespaced metadata key for one identity's schedule gate."""
+    return f"{_SCHEDULE_KEY_PREFIX}.{user_id}"
+
+
+def _resolve_schedule_owner(user_id: str | None) -> str:
+    """Resolve the schedule owner: explicit id, else the effective caller."""
+    if user_id:
+        return user_id
+    from weft.auth import resolve_caller_user_id
+
+    return resolve_caller_user_id()
+
+
+def _parse_ts(value: object) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+async def latest_consolidation_finished_at(pool: asyncpg.Pool) -> datetime | None:
+    """Most recent SUCCESSFUL consolidation completion across all owners.
+
+    Health and hygiene surfaces report one deployment-wide consolidation
+    state. Schedules are per-owner and every attempt record carries
+    ``last_success_at`` (stamped on completion, carried forward through
+    later attempts), so the freshest such timestamp is when consolidation
+    last succeeded for the deployment. Failed, partial, and lock-skipped
+    attempts cannot refresh the metric; records without any success stamp
+    (e.g. legacy shapes) count only when they are themselves ``completed``.
+    """
+    from weft.store import get_db
+
+    rows = await get_db(pool).fetch(
+        "SELECT value FROM weft_metadata WHERE key LIKE $1",
+        f"{_SCHEDULE_KEY_PREFIX}.%",
+    )
+    latest: datetime | None = None
+    for row in rows:
+        value = _decode_metadata_value(row["value"])
+        if value is None:
+            continue
+        success = _parse_ts(value.get("last_success_at"))
+        if success is None and value.get("status") == RUN_STATUS_COMPLETED:
+            success = _parse_ts(value.get("finished_at")) or _parse_ts(value.get("ran_at"))
+        if success is not None and (latest is None or success > latest):
+            latest = success
+    return latest
+
+
+def _schedule_decision(
+    meta: dict | None,
+    *,
+    interval_hours: int,
+    now: datetime,
+) -> tuple[bool, str]:
+    """Decide due/not-due from one owner's schedule record. Pure function.
+
+    Fail-open: any record shape without a usable timestamp for its status is
+    treated as due, so malformed or legacy markers can never wedge the gate.
+    """
+    if meta is None:
+        return True, ""
+
+    status = meta.get("status")
+    if status == RUN_STATUS_RUNNING:
+        started = _parse_ts(meta.get("started_at"))
+        if started is None or (now - started).total_seconds() >= _RUN_START_STALE_MINUTES * 60:
+            return True, ""
+        return False, "another consolidation is running"
+
+    if status in _RETRY_BACKOFF_STATUSES:
+        finished = _parse_ts(meta.get("finished_at")) or _parse_ts(meta.get("ran_at"))
+        if finished is None:
+            return True, ""
+        if (now - finished).total_seconds() < _RETRY_BACKOFF_MINUTES * 60:
+            return False, f"consolidation attempt {status}; retrying after backoff"
+        return True, ""
+
+    # Completed — including legacy records that carry ran_at without an
+    # explicit status.
+    if status in (RUN_STATUS_COMPLETED, None):
+        finished = _parse_ts(meta.get("finished_at")) or _parse_ts(meta.get("ran_at"))
+        if finished is None:
+            return True, ""
+        if (now - finished).total_seconds() / 3600 < interval_hours:
+            return False, "consolidation ran recently"
+        return True, ""
+
+    return True, ""
 
 
 async def should_consolidate(
     pool: asyncpg.Pool,
     *,
     interval_hours: int = _DEFAULT_INTERVAL_HOURS,
+    user_id: str | None = None,
 ) -> bool:
-    """Check if consolidation is due based on last run timestamp."""
+    """Check if consolidation is due for one owner's schedule."""
     from weft.store import get_metadata
 
-    meta = await get_metadata(pool, _META_KEY)
-    if meta is None:
-        return True  # Never run before
-    ran_at = meta.get("ran_at")
-    if not ran_at:
-        return True
-    last_run = datetime.fromisoformat(ran_at)
-    elapsed = (datetime.now(timezone.utc) - last_run).total_seconds() / 3600
-    return elapsed >= interval_hours
+    owner = _resolve_schedule_owner(user_id)
+    meta = await get_metadata(pool, consolidation_schedule_key(owner))
+    due, _ = _schedule_decision(
+        meta, interval_hours=interval_hours, now=datetime.now(timezone.utc),
+    )
+    return due
 
 
 async def record_consolidation_run(
     pool: asyncpg.Pool,
     *,
     memories_processed: int = 0,
-    status: str = "completed",
+    status: str = RUN_STATUS_COMPLETED,
+    user_id: str | None = None,
 ) -> None:
-    """Record that consolidation ran (optimistic — call before starting)."""
-    from weft.store import set_metadata
+    """Record one owner's consolidation attempt (manual/force paths).
 
-    await set_metadata(pool, _META_KEY, {
-        "ran_at": datetime.now(timezone.utc).isoformat(),
-        "memories_processed": memories_processed,
+    ``running`` writes a run-start marker so concurrent triggers skip and a
+    crashed attempt is taken over once stale. Any terminal status records
+    when the attempt finished, which is what the gate measures — a failed or
+    partial attempt therefore never suppresses retries for the full interval.
+    ``last_success_at`` is preserved across non-completed attempts so health
+    surfaces keep reporting the last successful completion.
+
+    The auto-scheduler does NOT use this helper: its claims and outcomes go
+    through _claim_schedule_slot / _record_attempt_outcome, which are atomic
+    and ownership-protected. This plain upsert stays for manual paths that
+    bypass the gate by design (e.g. ``auto-consolidate --force``).
+    """
+    from weft.store import get_metadata, set_metadata
+
+    owner = _resolve_schedule_owner(user_id)
+    key = consolidation_schedule_key(owner)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    prev = await get_metadata(pool, key)
+    carried = (prev or {}).get("last_success_at")
+    record = {
         "status": status,
-    })
+        "started_at": now_iso,
+        "memories_processed": memories_processed,
+    }
+    if status != RUN_STATUS_RUNNING:
+        record["finished_at"] = now_iso
+        record["ran_at"] = now_iso
+    success_at = now_iso if status == RUN_STATUS_COMPLETED else carried
+    if success_at:
+        record["last_success_at"] = success_at
+    await set_metadata(pool, key, record)
+
+
+def _decode_metadata_value(value: object) -> dict | None:
+    """Decode a raw weft_metadata JSONB cell (asyncpg may return str or dict)."""
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return None
+    return value if isinstance(value, dict) else None
+
+
+async def _claim_gate_slot(
+    pool: asyncpg.Pool,
+    *,
+    key: str,
+    interval_hours: int,
+) -> tuple[bool, str, str | None]:
+    """Atomically check due-ness and claim a schedule slot for one gate key.
+
+    Runs inside a short transaction on a dedicated raw pool connection:
+    a placeholder INSERT serializes first-ever claims, ``SELECT ... FOR
+    UPDATE`` takes the metadata row lock, and the due decision is re-checked
+    against the committed row under that lock. Returns
+    ``(claimed, refusal_reason, attempt_id)``. Used for both the per-owner
+    schedule keys and the deployment-wide global-maintenance key — in both
+    cases exactly one claim wins a due window, so a second passer can never
+    re-read the gate as due and double-execute before the first terminalizes.
+    """
+    now = datetime.now(timezone.utc)
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            await conn.execute(
+                """INSERT INTO weft_metadata (key, value, updated_at)
+                   VALUES ($1, '{"status": "__claim__"}'::jsonb, NOW())
+                   ON CONFLICT (key) DO NOTHING""",
+                key,
+            )
+            row = await conn.fetchrow(
+                "SELECT value FROM weft_metadata WHERE key = $1 FOR UPDATE",
+                key,
+            )
+            meta = _decode_metadata_value(row["value"]) if row is not None else None
+            due, reason = _schedule_decision(
+                meta, interval_hours=interval_hours, now=now,
+            )
+            if not due:
+                if row is not None and meta is not None and meta.get("status") == "__claim__":
+                    # We created the placeholder in this transaction and are
+                    # refusing the claim — remove it so no stub record lingers.
+                    await conn.execute("DELETE FROM weft_metadata WHERE key = $1", key)
+                return False, reason, None
+            attempt_id = uuid.uuid4().hex
+            record = {
+                "status": RUN_STATUS_RUNNING,
+                "started_at": now.isoformat(),
+                "attempt_id": attempt_id,
+            }
+            carried = (meta or {}).get("last_success_at")
+            if carried:
+                # Preserve the last successful completion across the new
+                # attempt so health surfaces never lose the prior success.
+                record["last_success_at"] = carried
+            await conn.execute(
+                """UPDATE weft_metadata
+                   SET value = $2::jsonb, updated_at = NOW()
+                   WHERE key = $1""",
+                key,
+                json.dumps(record),
+            )
+            return True, "", attempt_id
+
+
+async def _claim_schedule_slot(
+    pool: asyncpg.Pool,
+    *,
+    owner: str,
+    interval_hours: int,
+) -> tuple[bool, str, str | None]:
+    """Atomically claim one owner's consolidation run slot."""
+    return await _claim_gate_slot(
+        pool, key=consolidation_schedule_key(owner), interval_hours=interval_hours,
+    )
+
+
+async def _claim_global_maintenance_slot(
+    pool: asyncpg.Pool,
+    *,
+    interval_hours: int,
+) -> tuple[bool, str, str | None]:
+    """Atomically claim the deployment-wide global-maintenance slot.
+
+    Same protocol as the per-owner claim: two owners racing past the old
+    read-only gate both saw the global slot as due and could each execute
+    the global sub-passes before either recorded. Claiming makes the slot
+    busy under the row lock, so the second owner's pass runs without the
+    global sub-passes instead.
+    """
+    return await _claim_gate_slot(
+        pool, key=_GLOBAL_MAINTENANCE_KEY, interval_hours=interval_hours,
+    )
+
+
+async def _record_gate_outcome(
+    pool: asyncpg.Pool,
+    *,
+    key: str,
+    attempt_id: str,
+    status: str,
+    memories_processed: int = 0,
+) -> bool:
+    """Terminalize a claimed slot, but only if this attempt still owns it.
+
+    One short transaction: ownership check and row lock in the SELECT, then
+    the outcome write. ``completed`` stamps ``last_success_at`` with this
+    finish; every other outcome carries the previous success timestamp
+    forward, so a failed/partial/skipped attempt never erases the fact that
+    consolidation last succeeded.
+    """
+    now_iso = datetime.now(timezone.utc).isoformat()
+    async with pool.acquire() as conn:
+        async with conn.transaction():
+            row = await conn.fetchrow(
+                """SELECT value FROM weft_metadata
+                   WHERE key = $1 AND value->>'attempt_id' = $2
+                   FOR UPDATE""",
+                key, attempt_id,
+            )
+            if row is None:
+                return False
+            carried = (_decode_metadata_value(row["value"]) or {}).get("last_success_at")
+            record = {
+                "status": status,
+                "started_at": now_iso,
+                "finished_at": now_iso,
+                "ran_at": now_iso,
+                "memories_processed": memories_processed,
+                "attempt_id": attempt_id,
+            }
+            success_at = now_iso if status == RUN_STATUS_COMPLETED else carried
+            if success_at:
+                record["last_success_at"] = success_at
+            await conn.execute(
+                """UPDATE weft_metadata
+                   SET value = $2::jsonb, updated_at = NOW()
+                   WHERE key = $1""",
+                key,
+                json.dumps(record),
+            )
+            return True
+
+
+async def _record_attempt_outcome(
+    pool: asyncpg.Pool,
+    *,
+    owner: str,
+    attempt_id: str,
+    status: str,
+    memories_processed: int = 0,
+) -> bool:
+    """Terminalize one owner's claimed slot with attempt ownership protection."""
+    return await _record_gate_outcome(
+        pool,
+        key=consolidation_schedule_key(owner),
+        attempt_id=attempt_id,
+        status=status,
+        memories_processed=memories_processed,
+    )
 
 
 async def consolidate_if_due(
@@ -1751,38 +2118,163 @@ async def consolidate_if_due(
     *,
     interval_hours: int = _DEFAULT_INTERVAL_HOURS,
     dry_run: bool = False,
+    user_id: str | None = None,
 ) -> dict:
-    """Run consolidation if it hasn't run within interval_hours.
+    """Run consolidation if the effective owner's schedule is due.
+
+    The schedule owner is always the executing identity: an explicit
+    ``user_id`` binds the whole pass to that owner (claim, sub-passes, and
+    outcome), so an override can never schedule one owner while executing
+    under another's scope. With no ``user_id``, the owner is the ambient
+    identity.
 
     Returns a summary dict. Safe to call from background tasks —
-    all exceptions are caught and logged.
+    all exceptions are caught and logged. A preview (``dry_run=True``)
+    neither consumes the schedule nor writes a run-start marker.
     """
     try:
-        due = await should_consolidate(pool, interval_hours=interval_hours)
-        if not due:
-            return {"ran": False, "skipped_reason": "consolidation ran recently"}
+        owner = _resolve_schedule_owner(user_id)
+        # Bind the executing identity to the schedule owner. Owner-scoped
+        # sub-passes (decay / dedup / contradictions) run through acquire(),
+        # which SET LOCALs the ambient contextvar — binding here keeps gate
+        # and execution scope identical even when the caller passed an
+        # explicit user_id or runs without any ambient identity.
+        identity_token = None
+        if current_user_id.get() != owner:
+            identity_token = current_user_id.set(owner)
+        try:
+            return await _consolidate_if_due_bound(
+                pool, owner=owner, interval_hours=interval_hours, dry_run=dry_run,
+            )
+        finally:
+            if identity_token is not None:
+                current_user_id.reset(identity_token)
+    except Exception as e:
+        logger.warning("Auto-consolidation failed: %s", e)
+        return {"ran": False, "skipped_reason": f"error: {e}"}
 
-        # Optimistic write — prevents concurrent triggers from both firing
-        await record_consolidation_run(pool, status="running")
 
-        report = await consolidate(pool, dry_run=dry_run)
+async def _consolidate_if_due_bound(
+    pool: asyncpg.Pool,
+    *,
+    owner: str,
+    interval_hours: int,
+    dry_run: bool,
+) -> dict:
+    """Run the due-checked pass for an already-resolved, identity-bound owner."""
+    from weft.store import get_metadata
 
-        processed = len(report.decayed) + len(report.duplicates_merged) + len(report.contradictions_flagged)
-        await record_consolidation_run(pool, memories_processed=processed, status="completed")
-
-        logger.info(
-            "Auto-consolidation complete: %d decayed, %d merged, %d contradictions",
-            len(report.decayed), len(report.duplicates_merged), len(report.contradictions_flagged),
+    if dry_run:
+        # Preview: read-only due check, no claim, no schedule consumption.
+        # The advisory lock inside consolidate() still serializes previews
+        # against real runs.
+        meta = await get_metadata(pool, consolidation_schedule_key(owner))
+        due, skip_reason = _schedule_decision(
+            meta, interval_hours=interval_hours, now=datetime.now(timezone.utc),
         )
+        if not due:
+            return {"ran": False, "skipped_reason": skip_reason}
+        report = await consolidate(pool, dry_run=True)
         return {
             "ran": True,
+            "dry_run": True,
             "decayed": len(report.decayed),
             "duplicates_merged": len(report.duplicates_merged),
             "contradictions_flagged": len(report.contradictions_flagged),
             "errors": report.errors,
         }
-    except Exception as e:
-        logger.warning("Auto-consolidation failed: %s", e)
-        return {"ran": False, "skipped_reason": f"error: {e}"}
+
+    # Atomic due-check + claim: one short transaction decides and writes the
+    # run-start marker under the metadata row lock, so concurrent triggers
+    # are refused at the recheck instead of double-claiming. A crashed
+    # process's marker goes stale and is taken over after
+    # _RUN_START_STALE_MINUTES.
+    claimed, refusal_reason, attempt_id = await _claim_schedule_slot(
+        pool, owner=owner, interval_hours=interval_hours,
+    )
+    if not claimed:
+        return {"ran": False, "skipped_reason": refusal_reason}
+    assert attempt_id is not None  # claimed claims always carry an attempt id
+
+    # Claim the global-maintenance slot the same atomic way. Two owners
+    # racing past a read-only check both used to see the global slot as due
+    # and could each execute the global sub-passes before either recorded;
+    # under the row lock the second claim is refused, so only this pass
+    # includes them.
+    global_claimed, _, global_attempt_id = await _claim_global_maintenance_slot(
+        pool, interval_hours=interval_hours,
+    )
+    try:
+        report = await consolidate(
+            pool, dry_run=dry_run,
+            include_global_maintenance=global_claimed,
+        )
+    except Exception:
+        await _record_attempt_outcome(
+            pool, owner=owner, attempt_id=attempt_id,
+            status=RUN_STATUS_FAILED,
+        )
+        if global_claimed:
+            # This attempt held the global slot and did not complete it:
+            # record the failure so the gate backs off instead of wedging a
+            # running marker until stale takeover.
+            await _record_gate_outcome(
+                pool, key=_GLOBAL_MAINTENANCE_KEY, attempt_id=global_attempt_id,
+                status=RUN_STATUS_FAILED,
+            )
+        raise
+
+    processed = len(report.decayed) + len(report.duplicates_merged) + len(report.contradictions_flagged)
+    if getattr(report, "skipped", False):
+        # Another process held the advisory lock: nothing ran for this
+        # owner, so defer by the retry backoff, not the full interval.
+        status = RUN_STATUS_LOCK_SKIPPED
+    elif report.errors:
+        # The pass finished but some subsystems failed — partial, so
+        # retries are not blocked for the full interval.
+        status = RUN_STATUS_PARTIAL
+    else:
+        status = RUN_STATUS_COMPLETED
+    await _record_attempt_outcome(
+        pool, owner=owner, attempt_id=attempt_id,
+        status=status, memories_processed=processed,
+    )
+
+    if global_claimed:
+        # This attempt owned the global slot. Lock-skipped passes record no
+        # global success — the slot goes to lock_skipped (backoff) instead.
+        # Only global-subsystem errors count against it; owner-scoped
+        # failures are this owner's schedule problem.
+        if getattr(report, "skipped", False):
+            global_status = RUN_STATUS_LOCK_SKIPPED
+        else:
+            global_failed = any(
+                error.startswith(prefix)
+                for error in report.errors
+                for prefix in _GLOBAL_ERROR_PREFIXES
+            )
+            global_status = RUN_STATUS_PARTIAL if global_failed else RUN_STATUS_COMPLETED
+        await _record_gate_outcome(
+            pool, key=_GLOBAL_MAINTENANCE_KEY, attempt_id=global_attempt_id,
+            status=global_status,
+            memories_processed=report.replay_rows_done + report.access_logs_pruned,
+        )
+
+    logger.info(
+        "Auto-consolidation complete (%s, global=%s): %d decayed, %d merged, %d contradictions",
+        status,
+        global_claimed,
+        len(report.decayed), len(report.duplicates_merged), len(report.contradictions_flagged),
+    )
+    if status == RUN_STATUS_LOCK_SKIPPED:
+        # Nothing ran for this owner — another process held the lock.
+        return {"ran": False, "skipped_reason": "another consolidation was running"}
+    return {
+        "ran": True,
+        "decayed": len(report.decayed),
+        "duplicates_merged": len(report.duplicates_merged),
+        "contradictions_flagged": len(report.contradictions_flagged),
+        "errors": report.errors,
+    }
 
 

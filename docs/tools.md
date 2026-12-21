@@ -220,6 +220,10 @@ Consolidation uses similarity to find possible duplicates. It only archives a co
 
 Each run reviews all eligible memories for decay in pages. Duplicate and contradiction checks start from up to 1,000 and 500 memories per run, respectively. Subsequent live runs resume where each scan left off. A memory can match a neighbor outside the current page, but the nearest-neighbor search does not compare every possible pair.
 
+Automatic consolidation tracks each owner separately. A successful run starts the normal interval (24 hours by default). A failed, partially failed or lock-skipped attempt becomes eligible again after one hour. If a process exits without recording an outcome, another attempt can take over after 30 minutes. These are eligibility times: work starts on the next trigger, not on a timer.
+
+The first automatic trigger after upgrading may run once for each owner because the previous deployment-wide timestamp cannot identify which owner completed maintenance. Automatic replay and access-log pruning share a separate schedule across owners. Manual consolidation and forced runs bypass that shared schedule, so the next automatic run may repeat that work.
+
 ### `weft_extract`
 
 Extract memory candidates from a block of text using heuristic pattern matching. Returns proposals for review — does NOT auto-store. Use `weft_learn` for auto-storing.

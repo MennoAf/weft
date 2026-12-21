@@ -160,22 +160,22 @@ async def check_consolidation_overdue(
 ) -> list[dict]:
     """Alert when weft_consolidate hasn't run in N+ hours.
 
-    Singleton ``"global"`` dedup key — there's only one consolidation
-    state, so no per-target distinction.
+    The deployment-wide alert uses the most recent successful consolidation
+    across owners, not the most recent attempt.
     """
     cfg = config or MemoryHygieneConfig()
     cd = cooldowns or AlertCooldownConfig()
-    from weft.store import get_metadata
+    from weft.consolidation import latest_consolidation_finished_at
 
     now = datetime.now(timezone.utc)
 
     try:
-        meta = await get_metadata(pool, "last_consolidation_run")
+        last_run = await latest_consolidation_finished_at(pool)
     except Exception:
         logger.warning("memory_hygiene.consolidation.query_error", exc_info=True)
         return []
 
-    if meta is None:
+    if last_run is None:
         try:
             count = await get_db(pool).fetchval(
                 "SELECT count(*) FROM memories WHERE status = 'active'"
@@ -187,10 +187,6 @@ async def check_consolidation_overdue(
         is_overdue = True
         hours_since = None
     else:
-        ran_at = meta.get("ran_at")
-        if not ran_at:
-            return []
-        last_run = datetime.fromisoformat(ran_at)
         hours_since = (now - last_run).total_seconds() / 3600
         is_overdue = hours_since >= cfg.consolidation_overdue_hours
 
