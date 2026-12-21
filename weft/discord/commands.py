@@ -25,8 +25,9 @@ User-identity / RLS binding
 Discord interactions carry a ``interaction.user.id`` snowflake (str).  We
 resolve this to a Weft user UUID via the owner-mapping config (single-user
 mode today — see weft.config.DiscordConfig).  The resolved UUID is pushed
-into the ``current_user_id`` contextvar so ``weft.db.connection`` issues
-``SET LOCAL app.user_id`` and RLS scopes the write to the correct owner.
+into the ``current_user_id`` contextvar so ``weft.db.connection`` binds
+``app.user_id`` for the acquire() scope (session SET, transaction-scoped on
+poolers) and RLS scopes the write to the correct owner.
 
 TODO(multi-user): when more than one Discord account needs to map to Weft
 users, replace the two-scalar config with a dict[discord_snowflake, weft_uuid]
@@ -88,8 +89,9 @@ async def checkin_handler(
 
     # --- User-identity resolution (RLS binding) ---
     # Resolve the Discord user.id snowflake to the configured Weft user UUID.
-    # This must happen before any DB call so connection.py issues
-    # SET LOCAL app.user_id and RLS scopes the write to the correct owner.
+    # This must happen before any DB call so acquire() binds app.user_id for
+    # the scope (session SET, transaction-scoped on poolers) and RLS scopes
+    # the write to the correct owner.
     discord_cfg = load_config().discord
     if discord_cfg.owner_discord_id is None or discord_cfg.owner_weft_user_id is None:
         # Bot is running but owner mapping was never configured.
@@ -147,8 +149,8 @@ async def checkin_handler(
         )
         return
 
-    # Bind the resolved Weft user UUID into the RLS contextvar so that
-    # connection.py issues SET LOCAL app.user_id for the DB transaction.
+    # Bind the resolved Weft user UUID into the RLS contextvar so acquire()
+    # binds app.user_id for the scope (session SET, transaction-scoped on poolers).
     _token: Token[str | None] = current_user_id.set(weft_user_id)
     try:
         create = CheckInCreate(

@@ -35,7 +35,8 @@ database read. In precedence order: ``CostEnforcementConfig.owner_user_ids``
 existing trusted deployment owner ``WEFT_DEFAULT_USER_ID`` (the same source
 the recall-canary/board scheduler surfaces use). The cycle enforces exactly
 the resolved IDs, one isolated tick per owner: the owner's identity is bound
-(so ``acquire()`` issues ``SET LOCAL app.user_id`` and RLS applies) and
+(so ``acquire()`` binds ``app.user_id`` for the scope (session SET,
+transaction-scoped on poolers) and RLS applies) and
 every budget/state/policy query carries an explicit owner predicate, so
 isolation holds even when the runtime role bypasses RLS. The SYSTEM_GLOBAL
 sentinel is never treated as an owner, and the cycle fails visibly when no
@@ -310,9 +311,10 @@ async def enforce_cost_thresholds(
     tests) the tick runs in the caller's existing identity context and all
     rows are filtered by the session's ``app.user_id`` GUC. With an explicit
     ``user_id`` (the scheduler's per-owner fan-out) the owner's identity is
-    bound for the duration of the tick — ``acquire()`` issues ``SET LOCAL
-    app.user_id`` so RLS applies and every nested store call shares that
-    connection — and every budget/state/policy query additionally carries an
+    bound for the duration of the tick — ``acquire()`` binds ``app.user_id``
+    for the scope (session SET, transaction-scoped on poolers) so RLS applies
+    and every nested store call shares that connection — and every
+    budget/state/policy query additionally carries an
     explicit owner predicate, so the tick cannot see or write another
     owner's rows even when the runtime role bypasses RLS as table owner.
     """
@@ -333,9 +335,10 @@ async def enforce_cost_thresholds(
             pool, config=config, now=now, user_id=None, report=report,
         )
 
-    # Per-owner scheduler path: bind the owner identity so acquire() scopes
-    # the shared connection (SET LOCAL app.user_id) and nested store calls
-    # inherit it; explicit owner predicates inside _run_tick are the
+    # Per-owner scheduler path: bind the owner identity so acquire() binds
+    # app.user_id for the scope (session SET, transaction-scoped on poolers)
+    # and nested store calls inherit it; explicit owner predicates inside
+    # _run_tick are the
     # tenant boundary that survives an RLS-bypassing runtime role.
     report.owner_id = user_id
     token = current_user_id.set(user_id)
@@ -581,8 +584,9 @@ async def _run_enforcement_cycle(
     trusted source.
 
     Each configured owner gets one :func:`enforce_cost_thresholds` tick in
-    strict isolation: the owner's identity is bound (``acquire()`` issues
-    ``SET LOCAL app.user_id`` so RLS applies) and every budget/state/policy
+    strict isolation: the owner's identity is bound (``acquire()`` binds
+    ``app.user_id`` for the scope: session SET, transaction-scoped on poolers,
+    so RLS applies) and every budget/state/policy
     query carries an explicit owner predicate, so no owner's totals, state
     rows, overrides, or degradation fires bleed into another owner's pass
     even when the scheduler runtime role bypasses RLS as the table owner.

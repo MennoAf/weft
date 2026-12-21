@@ -4,7 +4,7 @@ Orthogonal to API key auth in weft/mcp/auth.py — that authenticates the
 MCP client, this identifies the *user* for Row Level Security scoping.
 
 Flow: HTTP Authorization header → extract_user_id() → current_user_id
-contextvar → connection.py reads it for SET LOCAL app.user_id.
+contextvar → connection.py binds app.user_id for the acquire() scope (session SET, transaction-scoped on poolers).
 
 Supports two verification modes (checked in order):
 1. **JWKS (asymmetric, RS256/ES256)** — the default for Supabase projects

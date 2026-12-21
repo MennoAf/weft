@@ -659,8 +659,9 @@ async def route(
                 except Exception:
                     logger.warning("route.embed_failed for intent: %s", intent.type)
 
-            # --- DB writes — must run inside acquire() so SET LOCAL
-            # app.user_id fires; without this the migration-34 NOT NULL on
+            # --- DB writes — must run inside acquire() so app.user_id is
+            # bound for the scope (session SET, transaction-scoped on poolers);
+            # without this the migration-34 NOT NULL on
             # memories.user_id (and the equivalent on entities) trips.
             async with acquire(pool):
                 # --- Resolve entities ---

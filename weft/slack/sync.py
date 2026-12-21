@@ -489,8 +489,9 @@ async def _store_message_memory(
         source=MemorySource.ingest,
         confidence=mapping.confidence,
     )
-    # acquire() so SET LOCAL app.user_id fires on the connection. Slack
-    # sync runs from a background scheduler task, so the contextvar is
+    # acquire() binds app.user_id for the scope (session SET,
+    # transaction-scoped on poolers). Slack sync runs from a background
+    # scheduler task, so the contextvar is
     # set at scheduler-loop entry (slack_sync_loop in weft.scheduler)
     # rather than by the HTTP middleware.
     async with acquire(pool):
@@ -525,8 +526,9 @@ async def _fetch_user_names_sdk(client) -> dict[str, str]:
 async def _archive_memory(pool: asyncpg.Pool, memory_id: str):
     """Archive a memory by ID."""
     try:
-        # acquire() so SET LOCAL app.user_id fires — without it the RLS
-        # WHERE predicate matches no rows under the non-superuser app
+        # acquire() binds app.user_id for the scope (session SET,
+        # transaction-scoped on poolers) — without it the RLS WHERE
+        # predicate matches no rows under the non-superuser app
         # role and the UPDATE silently no-ops.
         async with acquire(pool):
             await get_db(pool).execute(

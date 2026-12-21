@@ -38,7 +38,8 @@ async def store_entity(
     now = datetime.now(timezone.utc)
 
     # Explicit user_id on EntityCreate wins; otherwise fall through to the
-    # RLS session context (set by acquire() via SET LOCAL app.user_id). This
+    # RLS session context (bound by acquire() for the scope: session SET,
+    # transaction-scoped on poolers). This
     # matches store_memory / store_behavior / create_episode.
     await get_db(pool).execute(
         """
