@@ -354,10 +354,10 @@ async def _save_scan_cursor(
     safe — archived rows drop out of the scan and the contradiction
     relationship write is ON CONFLICT DO NOTHING.
 
-    Under an authenticated caller the write lands inside the pass's own
-    transaction (``find_duplicates``/``find_contradictions`` wrap the pass in
-    ``acquire()``), so the position commits atomically with the pass's
-    mutations. A failed write must not fail an otherwise successful pass —
+    The write runs on the pass's own identity-bound connection
+    (``find_duplicates``/``find_contradictions`` wrap the pass in
+    ``acquire()``) and commits independently of the pass's per-merge
+    transactions. A failed write must not fail an otherwise successful pass —
     the next run re-examines the same window.
     """
     try:
@@ -848,9 +848,10 @@ async def _find_duplicates(
             # pages. No writes, no authority change.
             await _advance_scan_cursor(pool, cursor_key, next_cursor)
             raise _ConsolidationIdentityError(identity_refusal)
-        # The pass completed successfully: record its sweep position. Under
-        # an authenticated caller this joins the pass's own transaction, so
-        # position and mutations commit (or roll back) together.
+        # The pass completed successfully: record its sweep position. The
+        # advance commits independently of the pass's per-merge transactions;
+        # a failed advance leaves the previous position, and the next run
+        # re-examines the same window.
         await _advance_scan_cursor(pool, cursor_key, next_cursor)
 
     return merged
@@ -1180,8 +1181,8 @@ async def _fresh_identity_scope(pool: asyncpg.Pool) -> AsyncIterator[asyncpg.Con
 
     Consolidation can be scheduled from an MCP handler that already has a
     connection bound in ``_current_conn``.  Clear only that inherited binding
-    so acquire() opens a new transaction for this independent pass; the
-    ambient current_user_id is intentionally preserved for SET LOCAL.
+    so acquire() opens a fresh identity-bound connection for this independent
+    pass; the ambient current_user_id is intentionally preserved.
     """
     token = _current_conn.set(None)
     try:
@@ -2136,7 +2137,8 @@ async def consolidate_if_due(
         owner = _resolve_schedule_owner(user_id)
         # Bind the executing identity to the schedule owner. Owner-scoped
         # sub-passes (decay / dedup / contradictions) run through acquire(),
-        # which SET LOCALs the ambient contextvar — binding here keeps gate
+        # which binds the ambient contextvar as app.user_id on the pass's
+        # connection — binding here keeps gate
         # and execution scope identical even when the caller passed an
         # explicit user_id or runs without any ambient identity.
         identity_token = None

@@ -863,8 +863,9 @@ async def assemble_board(
 
     RLS/GUC user scoping (Epic Critical Implementation Note / PRD R5): each
     per-source fetch runs inside `weft.db.connection.acquire(pool)`, which
-    issues `SET LOCAL app.user_id` for the connection it hands out from the
-    `current_user_id` contextvar (see `weft/auth.py`, `weft/topic_gather.py`
+    binds `app.user_id` on the connection it hands out from the
+    `current_user_id` contextvar (session-level `SET`, or `SET LOCAL` on
+    pooler pools; see `weft/auth.py`, `weft/topic_gather.py`
     for the same convention). `user_id` defaults to the ambient authenticated
     caller (`current_user_id` contextvar, mirroring
     `weft.auth.resolve_caller_user_id`'s precedence) and falls back to
@@ -1060,8 +1061,9 @@ async def assemble_board(
     # fan-out by clearing `_current_conn` in *this* context right before
     # gathering; each task's copied context then sees no existing
     # connection and calls `pool.acquire()` for its own. `current_user_id`
-    # is untouched by this reset, so `acquire()`'s `SET LOCAL app.user_id`
-    # still binds the correct RLS identity on every fresh connection.
+    # is untouched by this reset, so `acquire()` still binds the correct
+    # RLS identity on every fresh connection (session-level `SET
+    # app.user_id`, or `SET LOCAL` on pooler pools).
     token = current_user_id.set(user_id)
     conn_token = _current_conn.set(None)
     try:
@@ -1360,18 +1362,26 @@ async def act(
             f"allowlist ({sorted(ACT_ALLOWLIST)})"
         )
 
-    result = await dispatch(pool, args)
+    # The action write and its triage-event datapoint commit or roll back
+    # together. Under the base acquire() implementation they implicitly
+    # shared the scope-wide transaction; acquire() no longer provides one,
+    # so act() opens its own. Both writes route through acquire()/
+    # get_db() (idempotent), so they pin to one connection whether or not
+    # the caller already holds a scope.
+    async with acquire(pool) as conn:
+        async with conn.transaction():
+            result = await dispatch(pool, args)
 
-    await record_triage_event(
-        pool,
-        item_id=item_id,
-        source=source,
-        kind=kind,
-        urgency_at_surface=urgency_at_surface,
-        age_days_at_surface=age_days_at_surface,
-        verb=verb,
-        snooze_duration_days=snooze_duration_days,
-    )
+            await record_triage_event(
+                pool,
+                item_id=item_id,
+                source=source,
+                kind=kind,
+                urgency_at_surface=urgency_at_surface,
+                age_days_at_surface=age_days_at_surface,
+                verb=verb,
+                snooze_duration_days=snooze_duration_days,
+            )
 
     if hasattr(result, "to_dict"):
         return result.to_dict()

@@ -178,7 +178,12 @@ async def test_loader_configured_value_is_used_when_lifespan_has_no_config():
 
 @asynccontextmanager
 async def _noop_acquire(_pool):
-    yield SimpleNamespace()
+    @asynccontextmanager
+    async def _noop_transaction():
+        yield
+
+    conn = SimpleNamespace(transaction=_noop_transaction)
+    yield conn
 
 
 class _FakeMemory:

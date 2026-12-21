@@ -737,25 +737,28 @@ async def weft_remember(
                         await app.cache.invalidate_stats()
                     return result
 
-            memory = await store_memory(app.pool, create, embedding=embedding)
+            # The candidate mark must not be orphaned: store + mark commit or
+            # roll back together. Nested acquire reuses this scope's
+            # connection, so both writes land in one transaction.
+            merge_candidate_pair = (
+                dedup is not None
+                and dedup.action == "merge_candidate"
+                and dedup.existing_memory is not None
+            )
+            async with acquire(app.pool) as conn:
+                async with conn.transaction():
+                    memory = await store_memory(app.pool, create, embedding=embedding)
+                    if merge_candidate_pair:
+                        await mark_merge_candidate_quarantine(
+                            app.pool, memory.id, dedup.existing_memory.id,
+                        )
             await app.cache.set_memory(memory)
             await app.cache.invalidate_stats()
 
             # L2 post-store handling ─────────────────────────────────────────
             # (a) Cross-project merge candidate: route through the quarantine review
             #     surface (weft_quarantine_review) so a supervisor can approve/reject.
-            if (
-                dedup is not None
-                and dedup.action == "merge_candidate"
-                and dedup.existing_memory is not None
-            ):
-                # Mark pending_review + link candidate -> existing belief so the
-                # quarantine merge action knows what to append the facet to.
-                # Without the edge the candidate sits reviewable-but-orphaned
-                # (loom-c82bd8d8).
-                await mark_merge_candidate_quarantine(
-                    app.pool, memory.id, dedup.existing_memory.id,
-                )
+            if merge_candidate_pair:
                 memory = memory.model_copy(update={"review_status": "pending_review"})
                 logger.info(
                     "weft_remember: merge candidate %s marked pending_review "
@@ -2920,8 +2923,9 @@ async def weft_status(
                 finally:
                     current_user_id.reset(tok)
 
-            # Set user context BEFORE acquire() so its SET LOCAL app.user_id
-            # fires and the cost_entries.user_id GUC default resolves to the
+            # Set user context BEFORE acquire() so app.user_id is bound for
+            # the scope (session SET, transaction-scoped on poolers) and the
+            # cost_entries.user_id GUC default resolves to the
             # caller (not NULL). See weft-49bd0550 / weft-93733760.
             tok = current_user_id.set(user_id)
             try:

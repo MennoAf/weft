@@ -61,7 +61,8 @@ def _owner_user_id() -> str | None:
 async def _as_owner(pool: asyncpg.Pool):
     """Bind the owner identity and open an RLS-scoped connection for a write.
 
-    Sets `current_user_id` (so `acquire()` issues `SET LOCAL app.user_id`) and
+    Sets `current_user_id` (so `acquire()` binds `app.user_id`: session-level
+    `SET`, or `SET LOCAL` on pooler pools) and
     holds one scoped connection, which every nested `get_db(pool)` /
     `acquire(pool)` inside `act()` reuses — mirroring how the MCP tool handlers
     wrap their bodies. This is what lets the tracker UPDATE and the

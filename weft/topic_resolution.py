@@ -95,7 +95,8 @@ async def resolve_topic(
 
     Resolution order:
     1. Look up topic_resolution_aliases by normalized token under RLS
-       (SET LOCAL app.user_id so RLS INSERT/UPDATE policies are satisfied).
+       (acquire() binds app.user_id for the scope: session SET,
+       transaction-scoped on poolers, so RLS INSERT/UPDATE policies are satisfied).
        If a row exists → bump hit_count + increment alias_hits counter + return
        resolved_tags.
     2. ELSE → naive normalization: [lower(topic_string), 'entity:' + lower(topic_string)].
@@ -110,9 +111,9 @@ async def resolve_topic(
     """
     token = _normalize_token(topic_string)
 
-    # Step 1: alias lookup under RLS. acquire() sets app.user_id (with the same
-    # alphanumeric guard this code used to inline) and runs inside a transaction,
-    # so the SELECT + hit_count UPDATE are atomic.
+    # Step 1: alias lookup under RLS. acquire() binds app.user_id for the
+    # scope (session SET, transaction-scoped on poolers), with the same
+    # alphanumeric guard this code used to inline.
     row = None
     tok = current_user_id.set(user_id)
     try:

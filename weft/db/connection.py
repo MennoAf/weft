@@ -31,6 +31,25 @@ _DEFAULT_ACQUIRE_TIMEOUT = 10.0
 # (int -> float); a leak here is negligible for the once-per-process pool.
 _ACQUIRE_TIMEOUTS: dict[int, float | None] = {}
 
+# Pools whose DSN is a transaction-mode pooler (Supabase pooler: port 6543
+# or *.pooler.supabase.com). A session-level SET there is not safe: the
+# pooler may route each statement to a different backend, so an identity
+# set on one connection would not guard the next query. Such pools keep
+# the base identity path — SET LOCAL app.user_id inside a transaction that
+# pins one backend for the whole scope. Keyed by id(pool) for the same
+# __slots__ reason as _ACQUIRE_TIMEOUTS; a stale id collision can only
+# misflag a direct pool toward the safe transaction path, never the reverse.
+_POOLER_POOLS: set[int] = set()
+
+
+def _is_pooler_dsn(dsn: str) -> bool:
+    """True when the DSN targets a transaction-mode pooler.
+
+    The same DSN shapes create_pool detects for statement_cache_size=0
+    (Supabase Supavisor/PgBouncer: port 6543 or pooler.supabase.com host).
+    """
+    return ":6543/" in dsn or "pooler.supabase.com" in dsn
+
 
 def _resolve_user_id() -> str | None:
     """Resolve the current user ID from the contextvar set by middleware."""
@@ -38,8 +57,9 @@ def _resolve_user_id() -> str | None:
 
 # Connection contextvar: when set (inside acquire()), store functions use
 # this connection instead of the pool.  This ensures all DB operations
-# within an MCP tool call share a single connection with SET LOCAL
-# app.user_id active, making RLS policies effective.
+# within an MCP tool call share a single connection with app.user_id bound
+# (session-level SET, or SET LOCAL inside the scope's transaction on
+# transaction-mode poolers), making RLS policies effective.
 _current_conn: ContextVar[asyncpg.Connection | None] = ContextVar(
     "_current_conn", default=None,
 )
@@ -53,8 +73,10 @@ def get_db(pool: asyncpg.Pool) -> Union[asyncpg.Pool, asyncpg.Connection]:
     identically regardless of which is returned.
 
     When inside an acquire() context, the returned connection has
-    SET LOCAL app.user_id active, so RLS policies filter correctly.
-    When outside (tests, CLI, background tasks), the pool is returned
+    app.user_id bound (session-level SET with guaranteed reset on direct
+    connections, SET LOCAL inside the scope's transaction on
+    transaction-mode poolers), so RLS policies filter correctly.  When
+    outside (tests, CLI, background tasks), the pool is returned
     and queries run without user scoping — seeing only global rows.
     """
     conn = _current_conn.get(None)
@@ -190,6 +212,13 @@ async def create_pool(
         "max_size": config.database.pool_max_size,
         "init": _pgvector_codec_init,
     }
+    # Pool-return safety for the session-level app.user_id acquire() sets on
+    # direct connections: asyncpg's default release reset (Connection.reset →
+    # get_reset_query) runs ``RESET ALL`` (plus pg_advisory_unlock_all /
+    # CLOSE ALL / UNLISTEN *), clearing any identity that escaped acquire()'s
+    # finally-reset.  Keep the default hook — overriding it would drop those
+    # other reset statements.  Pooler-flagged pools use SET LOCAL, which
+    # clears itself when the scope's transaction ends.
     if connect_timeout is not None:
         # asyncpg's timeout bounds initial pool connection establishment; it is
         # separate from command_timeout and Pool.acquire wait timeouts.
@@ -201,7 +230,7 @@ async def create_pool(
     if config.database.statement_cache_size is not None:
         kwargs["statement_cache_size"] = config.database.statement_cache_size
     # Supabase pooler requires statement_cache_size=0 (no prepared statements)
-    elif ":6543/" in dsn or "pooler.supabase.com" in dsn:
+    elif _is_pooler_dsn(dsn):
         kwargs["statement_cache_size"] = 0
     # cloud Postgres providers. Do not weaken TLS verification for pooler
     # compatibility: a public deployment must authenticate the database peer.
@@ -239,6 +268,8 @@ async def create_pool(
     try:
         pool = await asyncpg.create_pool(dsn, **kwargs)
         _ACQUIRE_TIMEOUTS[id(pool)] = config.database.acquire_timeout
+        if _is_pooler_dsn(dsn):
+            _POOLER_POOLS.add(id(pool))
         return pool
     except (ConnectionRefusedError, OSError) as exc:
         # A paused Supabase project refuses connections at the socket layer,
@@ -320,6 +351,8 @@ async def create_pool(
         )
         pool = await asyncpg.create_pool(dsn, **kwargs)
         _ACQUIRE_TIMEOUTS[id(pool)] = config.database.acquire_timeout
+        if _is_pooler_dsn(dsn):
+            _POOLER_POOLS.add(id(pool))
         return pool
 
 
@@ -375,9 +408,23 @@ async def set_user_context(conn: asyncpg.Connection) -> None:
 async def acquire(pool: asyncpg.Pool) -> AsyncIterator[asyncpg.Connection]:
     """Acquire a connection with user identity context.
 
-    Wraps ``pool.acquire()`` and issues ``SET LOCAL app.user_id``
-    inside a transaction when a user is authenticated.  Also sets
-    the ``_current_conn`` contextvar so downstream code can call
+    Wraps ``pool.acquire()`` and issues a session-level
+    ``SET app.user_id`` when a user is authenticated.  Unlike
+    ``SET LOCAL``, a session-level SET needs no open transaction, so slow
+    work inside the scope (LLM calls, embedding calls, consolidation)
+    does not hold an idle-in-transaction connection.  The GUC is reset
+    when the scope exits (normal return, exception, or cancellation), and
+    asyncpg's default pool-release reset (``RESET ALL``) clears it again
+    before the connection reaches the next acquirer.
+
+    On transaction-mode poolers (Supabase pooler DSNs — see
+    ``_POOLER_POOLS``) a session-level SET is not safe: the pooler may
+    route later statements to other backends.  Those pools keep the base
+    path — ``SET LOCAL app.user_id`` inside a transaction spanning the
+    scope — re-accepting the idle-in-transaction hold in exchange for a
+    correct identity.
+
+    Also sets the ``_current_conn`` contextvar so downstream code can call
     ``get_db(pool)`` to reuse this RLS-scoped connection.
 
     **Idempotent:** if already inside an ``acquire()`` context,
@@ -406,30 +453,45 @@ async def acquire(pool: asyncpg.Pool) -> AsyncIterator[asyncpg.Connection]:
     acquire_timeout = _ACQUIRE_TIMEOUTS.get(id(pool), _DEFAULT_ACQUIRE_TIMEOUT)
     async with pool.acquire(timeout=acquire_timeout) as conn:
         user_id = _resolve_user_id()
-        if user_id is not None:
-            # SET LOCAL requires a transaction context.
-            async with conn.transaction():
-                # Use the shared validator — same logic as
-                # set_user_context_value, just inlined here because
-                # we need to manage the contextvar token within the
-                # transaction scope.
-                if not _validate_user_id(user_id):
-                    logger.warning("Rejecting suspicious user_id: %r", user_id)
-                    token = _current_conn.set(conn)
-                    try:
-                        yield conn
-                    finally:
-                        _current_conn.reset(token)
-                else:
+        if user_id is not None and not _validate_user_id(user_id):
+            # Same rejection behavior as set_user_context_value: log and
+            # yield the connection without any identity set, so RLS sees
+            # only the SYSTEM_GLOBAL sentinel rows.
+            logger.warning("Rejecting suspicious user_id: %r", user_id)
+            user_id = None
+        token = _current_conn.set(conn)
+        user_set = False
+        try:
+            if user_id is not None and id(pool) in _POOLER_POOLS:
+                # Transaction-mode pooler: a session-level SET may land on a
+                # backend different from the queries it must guard, so keep
+                # the base behavior — SET LOCAL inside a transaction that
+                # pins one backend for the scope.  The idle-in-transaction
+                # hold this function otherwise avoids is re-accepted here
+                # in exchange for a correct identity.
+                async with conn.transaction():
                     await conn.execute(f"SET LOCAL app.user_id = '{user_id}'")
-                    token = _current_conn.set(conn)
-                    try:
-                        yield conn
-                    finally:
-                        _current_conn.reset(token)
-        else:
-            token = _current_conn.set(conn)
-            try:
+                    yield conn
+            else:
+                if user_id is not None:
+                    # Session-level SET — no transaction wrapper.  The identity
+                    # applies to every statement in the scope, and callers' own
+                    # ``conn.transaction()`` blocks stay independent: BEGIN and
+                    # COMMIT do not touch session-level GUCs.
+                    await conn.execute(f"SET app.user_id = '{user_id}'")
+                    user_set = True
                 yield conn
-            finally:
-                _current_conn.reset(token)
+        finally:
+            _current_conn.reset(token)
+            if user_set:
+                # Guaranteed reset on every exit path.  A failure here
+                # (dead connection, timeout) is logged, not raised: the
+                # body's exception must not be masked, and asyncpg's
+                # pool-release reset — or connection termination when the
+                # reset fails — handles the leftover GUC.
+                try:
+                    await conn.execute("RESET app.user_id")
+                except (asyncpg.PostgresError, OSError, TimeoutError) as exc:
+                    logger.warning(
+                        "Failed to RESET app.user_id on scope exit: %s", exc
+                    )
