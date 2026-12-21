@@ -76,18 +76,31 @@ async def test_lookup_round_trip(pool):
 
 @pytest.mark.asyncio
 async def test_lookup_bumps_last_used_at(pool):
+    """Lookup records usage in ``last_used_at``, throttled: the first
+    lookup of a never-used token bumps it, and lookups inside
+    ``LAST_USED_AT_BUMP_LAG`` do not re-bump (public issue #23 — the
+    auth path is a read-only SELECT and only the conditional bump
+    writes). The returned row shows ``last_used_at`` as of the auth
+    SELECT, so the first lookup sees None even though its bump lands
+    moments later; the second lookup reads the stored value back."""
     plaintext, _ = await issue_token(pool, user_id="u-3", caller_mode="supervisor")
 
     first = await lookup_token(pool, plaintext)
     assert first is not None
-    assert first.last_used_at is not None
+    assert first.last_used_at is None
 
-    # Sleep enough that NOW() advances on Postgres' microsecond clock.
+    # The first lookup's throttled bump has landed by now — this
+    # lookup's auth SELECT observes the stored timestamp.
     await asyncio.sleep(0.01)
     second = await lookup_token(pool, plaintext)
     assert second is not None
     assert second.last_used_at is not None
-    assert second.last_used_at > first.last_used_at
+
+    # Inside the lag window the stored value must not move — only the
+    # throttled bump is skipped; auth itself still resolves the token.
+    third = await lookup_token(pool, plaintext)
+    assert third is not None
+    assert third.last_used_at == second.last_used_at
 
 
 @pytest.mark.asyncio
