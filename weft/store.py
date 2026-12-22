@@ -1110,8 +1110,27 @@ async def upsert_by_topic(
     NULLed (a stale vector must not survive a text change) and the NULL-vector
     re-embed backfill can recover it from the canonical composition.
 
+    Parity with ``store_memory`` (issue #28): creates stamp Layer-1
+    ``write_provenance`` and run the Layer-3 quarantine gate (agent-mode
+    instruction-shaped content lands as ``review_status='pending_review'``),
+    both paths normalize ``project_id`` into lowercase ``project_facets``, and
+    both paths flip cached topic digests to stale so reads regenerate after a
+    content change. Updates keep the row's existing provenance and review
+    status; only ``store_memory``-style creates are quarantined here.
+
     Returns the updated or newly created Memory.
     """
+    write_provenance = get_caller_mode()
+    review_status = "active"
+    if write_provenance == "agent" and looks_like_instruction(content):
+        review_status = "pending_review"
+        logger.info(
+            "quarantine: agent-provenance upsert flagged as pending_review (topic=%s)",
+            topic,
+        )
+    normalized_facets = {project_id.lower()} if project_id else set()
+    project_facets = sorted(normalized_facets)
+
     async with acquire(pool) as conn:
         async with conn.transaction():
             # Look for an existing active memory with exact topic match
@@ -1197,57 +1216,89 @@ async def upsert_by_topic(
                     f"UPDATE memories SET {set_clause} WHERE id = ${idx} RETURNING *",
                     *params,
                 )
-                return _row_to_memory(row)
-
-            # Create a new memory
-            memory_id = _weft_id()
-            now = datetime.now(timezone.utc)
-            token_count = estimate_tokens(content)
-            await conn.execute(
-                """
-                INSERT INTO memories (
-                    id, type, topic, content, source, confidence,
-                    token_count, created_at, updated_at, accessed_at,
-                    access_count, project_id, embedding, status,
-                    pinned, review_after, user_id, embed_composition_version
-                ) VALUES (
-                    $1, $2, $3, $4, $5, $6,
-                    $7, $8, $8, $8,
-                    0, $9, $10::vector, 'active',
-                    false, $11, nullif(current_setting('app.user_id', true), ''), $12
+                result = _row_to_memory(row)
+            else:
+                # Create a new memory
+                memory_id = _weft_id()
+                now = datetime.now(timezone.utc)
+                token_count = estimate_tokens(content)
+                await conn.execute(
+                    """
+                    INSERT INTO memories (
+                        id, type, topic, content, source, confidence,
+                        token_count, created_at, updated_at, accessed_at,
+                        access_count, project_id, embedding, status,
+                        pinned, review_after, user_id, embed_composition_version,
+                        write_provenance, review_status, project_facets
+                    ) VALUES (
+                        $1, $2, $3, $4, $5, $6,
+                        $7, $8, $8, $8,
+                        0, $9, $10::vector, 'active',
+                        false, $11, nullif(current_setting('app.user_id', true), ''), $12,
+                        $13, $14, $15
+                    )
+                    """,
+                    memory_id,
+                    memory_type.value,
+                    topic,
+                    content,
+                    source.value,
+                    confidence,
+                    token_count,
+                    now,
+                    project_id,
+                    embedding,
+                    review_after,
+                    EMBED_COMPOSITION_VERSION,
+                    write_provenance,
+                    review_status,
+                    project_facets,
                 )
-                """,
-                memory_id,
-                memory_type.value,
-                topic,
-                content,
-                source.value,
-                confidence,
-                token_count,
-                now,
-                project_id,
-                embedding,
-                review_after,
-                EMBED_COMPOSITION_VERSION,
-            )
 
-            return Memory(
-                id=memory_id,
-                type=memory_type,
-                topic=topic,
-                content=content,
-                source=source,
-                confidence=confidence,
-                token_count=token_count,
-                created_at=now,
-                updated_at=now,
-                accessed_at=now,
-                access_count=0,
-                project_id=project_id,
-                status=MemoryStatus.active,
-                pinned=False,
-                review_after=review_after,
-            )
+                result = Memory(
+                    id=memory_id,
+                    type=memory_type,
+                    topic=topic,
+                    content=content,
+                    source=source,
+                    confidence=confidence,
+                    token_count=token_count,
+                    created_at=now,
+                    updated_at=now,
+                    accessed_at=now,
+                    access_count=0,
+                    project_id=project_id,
+                    status=MemoryStatus.active,
+                    pinned=False,
+                    review_after=review_after,
+                    write_provenance=write_provenance,
+                    review_status=review_status,
+                    project_facets=project_facets,
+                )
+
+        # V3 write-invalidation parity with store_memory: flip any cached
+        # digest for these topic tags to stale=True so the next read
+        # regenerates a fresh digest from the written content. This is a
+        # post-commit hygiene hook (same placement as the revise_memory and
+        # quarantine invalidation hooks): a DB error in the flip must never
+        # roll back the memory write, and running it after COMMIT means the
+        # hook's own failure cannot silently doom the transaction. Best
+        # effort: failures are swallowed and logged.
+        if topic:
+            try:
+                from weft.topic_digest_cache import mark_stale_for_tags
+
+                user_id_val = current_user_id.get()
+                if user_id_val:
+                    await mark_stale_for_tags(pool, user_id_val, topic)
+            except Exception as exc:
+                logger.warning(
+                    "upsert_by_topic: digest invalidation hook failed (topic=%s): %s",
+                    topic,
+                    exc,
+                )
+
+        return result
 
 
 async def delete_memory(pool: asyncpg.Pool, memory_id: str, *, hard: bool = False) -> bool:
