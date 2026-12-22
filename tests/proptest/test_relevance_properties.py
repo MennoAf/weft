@@ -87,6 +87,9 @@ unit_float = st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False)
 half_life = st.floats(0.01, 3650.0, allow_nan=False, allow_infinity=False)
 positive_half_life = st.floats(1e-3, 36500.0, allow_nan=False, allow_infinity=False)
 age_delta = st.timedeltas(min_value=timedelta(0), max_value=timedelta(days=100_000))
+positive_age_delta = st.timedeltas(
+    min_value=timedelta(microseconds=1), max_value=timedelta(days=100_000)
+)
 access_counts = st.integers(min_value=0, max_value=10**18)
 
 weight_sets = st.builds(
@@ -148,6 +151,23 @@ def _sorted_ages(count: int) -> st.SearchStrategy[list[timedelta]]:
 
 # --- 1. closed-form factor checks ---------------------------------------------
 
+# datetime resolution is 1 microsecond. An age of `hl` days built as
+# timedelta(days=hl) can land up to half a microsecond away from `hl`, which
+# perturbs the decay exponent by up to (0.5us / 86400s) / hl and the returned
+# factor by up to ln(2) * that, relative. For hl below ~4.011e-3 days that
+# bound exceeds the flat 1e-9 contract, so the tolerance widens to exactly the
+# quantization bound for tiny half-lives and stays at 1e-9 everywhere else
+# (plus a few ulps of slack for the final division and pow).
+_DATETIME_HALF_MICROSECOND_IN_DAYS = 0.5e-6 / 86400.0
+
+
+def _half_life_rel_tol(hl: float) -> float:
+    """rel_tol for "recency at one half-life is 0.5" under microsecond
+    datetime quantization: stays at the flat 1e-9 wherever that is already
+    achievable, and widens only to the physical quantization bound (plus a
+    few ulps of slack) for half-lives too small for datetime to represent."""
+    return max(1e-9, math.log(2.0) * _DATETIME_HALF_MICROSECOND_IN_DAYS / hl + 5e-16)
+
 
 @pytest.mark.parametrize("hl", [30.0, 1.0, 365.0, 0.5])
 def test_recency_at_half_life_is_one_half(hl: float) -> None:
@@ -158,8 +178,36 @@ def test_recency_at_half_life_is_one_half(hl: float) -> None:
 
 @given(hl=positive_half_life)
 def test_recency_at_generated_half_life_is_one_half(hl: float) -> None:
+    """Same closed-form check over generated half-lives, with a tolerance
+    derived from microsecond datetime quantization: timedelta(days=hl) cannot
+    represent `hl` exactly, so for tiny half-lives the exponent deviates from
+    1.0 by more than a flat 1e-9 allows (LT-weftpublic-0020)."""
     accessed = NOW - timedelta(days=hl)
-    assert math.isclose(recency_factor(accessed, now=NOW, half_life_days=hl), 0.5, rel_tol=1e-9)
+    assert math.isclose(recency_factor(accessed, now=NOW, half_life_days=hl), 0.5,
+                        rel_tol=_half_life_rel_tol(hl))
+
+
+def test_recency_generated_half_life_quantization_regression() -> None:
+    """Deterministic regression for the intermittent Hypothesis failure
+    (LT-weftpublic-0020): with hl=0.00355797178855801, timedelta(days=hl)
+    quantizes the age to 0.0035579717939814817 days, the decay exponent is
+    1 + 1.52e-9, and the factor lands at ~0.4999999994717125 -- outside the
+    old flat rel_tol=1e-9 but inside the quantization-derived bound."""
+    hl = 0.00355797178855801
+    accessed = NOW - timedelta(days=hl)
+    assert math.isclose(recency_factor(accessed, now=NOW, half_life_days=hl), 0.5,
+                        rel_tol=_half_life_rel_tol(hl))
+
+
+@given(age=positive_age_delta)
+def test_recency_at_quantized_age_half_life_is_exactly_one_half(age: timedelta) -> None:
+    """Implementation-precision contract: when the half-life equals the age
+    datetime can actually represent, the exponent is exactly 1.0 and the
+    factor must be exactly 0.5, not merely close."""
+    accessed = NOW - age
+    quantized_days = (NOW - accessed).total_seconds() / 86400
+    assert quantized_days > 0
+    assert recency_factor(accessed, now=NOW, half_life_days=quantized_days) == 0.5
 
 
 def test_recency_default_half_life_constant_is_30_days() -> None:
