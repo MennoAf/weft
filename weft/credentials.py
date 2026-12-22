@@ -212,6 +212,18 @@ async def issue_token(
     return plaintext, _row_to_model(row)
 
 
+# How stale ``last_used_at`` may get before a lookup refreshes it.
+# ``last_used_at`` is an operator-audit artifact, never an auth input:
+# the stored value may trail real usage by up to this lag, and nothing
+# in the auth path consults it. In exchange, an authenticated request
+# is a read-only SELECT in the common case — the per-request UPDATE
+# this replaces issued a new row version on every call and serialized
+# concurrent requests from the same token on row-lock contention
+# (public issue #23: at sustained load that is ~87 row-versions/hour
+# of churn plus autovacuum pressure).
+LAST_USED_AT_BUMP_LAG = timedelta(seconds=300)
+
+
 async def lookup_token(
     pool: asyncpg.Pool, plaintext_token: str
 ) -> TokenRow | None:
@@ -222,8 +234,17 @@ async def lookup_token(
     intentional, otherwise a probe could distinguish "this token never
     existed" from "this token existed but was revoked."
 
-    On a successful match this also bumps ``last_used_at`` to now. The
-    update is fire-and-forget from the caller's perspective; if the
+    Authentication itself is a read-only SELECT. ``last_used_at`` is
+    refreshed only when the stored value is older than
+    ``LAST_USED_AT_BUMP_LAG`` — see :func:`_maybe_bump_last_used_at` —
+    so it stays accurate to within that lag: operator-audit quality,
+    not per-request precision. Because the bump runs after the SELECT,
+    the returned row shows ``last_used_at`` as of auth time; the very
+    first lookup of a fresh token returns ``None`` even though its
+    bump lands moments later. Consumers must treat the field as an
+    audit artifact, not "last request time".
+
+    The bump is fire-and-forget from the caller's perspective; if the
     write fails it doesn't fail the lookup."""
     if not plaintext_token:
         return None
@@ -231,21 +252,75 @@ async def lookup_token(
     token_hash = _hash_plaintext(plaintext_token)
     row = await pool.fetchrow(
         """
-        UPDATE weft_tokens
-        SET last_used_at = now()
+        SELECT token_hash, user_id, caller_mode, label,
+               created_at, last_used_at, expires_at, revoked_at
+        FROM weft_tokens
         WHERE token_hash = $1
           AND revoked_at IS NULL
           AND (expires_at IS NULL OR expires_at > now())
-        RETURNING token_hash, user_id, caller_mode, label,
-                  created_at, last_used_at, expires_at, revoked_at
         """,
         token_hash,
     )
     if row is None:
         return None
     model = _row_to_model(row)
+    await _maybe_bump_last_used_at(pool, token_hash, model.last_used_at)
     _maybe_warn_legacy_env_key(model)
     return model
+
+
+async def _maybe_bump_last_used_at(
+    pool: asyncpg.Pool,
+    token_hash: str,
+    last_used_at: datetime | None,
+) -> None:
+    """Refresh ``last_used_at`` at most once per ``LAST_USED_AT_BUMP_LAG``.
+
+    Operator-audit semantics: after this runs, the stored timestamp
+    means "this token was used no earlier than now minus the lag" — a
+    window, not an instant. Nothing reads the field for auth, so a
+    few minutes of staleness costs nothing. The bound also assumes
+    roughly synchronized app and database clocks; skew only shifts
+    bump frequency, never the write bound, which the SQL WHERE
+    clause enforces on database time.
+
+    The staleness decision runs twice on purpose. The Python-side
+    check — against the value the auth SELECT already read — skips
+    the write entirely for the common case of a token used again
+    inside the lag window. The UPDATE's WHERE clause then re-checks
+    the same condition against *current* database state, so racing
+    lookups from separate processes can all issue the statement yet
+    only the first to win the row lock produces a new row version;
+    the rest affect zero rows. Throttling lives in the database, not
+    in any in-process cache, so it holds across restarts and across
+    multiple server instances.
+
+    Any database failure here is swallowed at DEBUG level: a missed
+    audit bump must never fail an authentication."""
+    if (
+        last_used_at is not None
+        and datetime.now(timezone.utc) - last_used_at < LAST_USED_AT_BUMP_LAG
+    ):
+        return
+    try:
+        await pool.execute(
+            """
+            UPDATE weft_tokens
+            SET last_used_at = now()
+            WHERE token_hash = $1
+              AND revoked_at IS NULL
+              AND (expires_at IS NULL OR expires_at > now())
+              AND (last_used_at IS NULL
+                   OR last_used_at < now() - $2::interval)
+            """,
+            token_hash,
+            LAST_USED_AT_BUMP_LAG,
+        )
+    except asyncpg.PostgresError as exc:
+        logger.debug(
+            "last_used_at bump skipped for hash=%s…: %s",
+            token_hash[:8], exc,
+        )
 
 
 async def revoke_token(
