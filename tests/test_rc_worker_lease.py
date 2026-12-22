@@ -20,7 +20,7 @@ from weft.worker_lease import (
 @pytest.mark.asyncio
 async def test_v76_is_discovered_ledger_matches_and_schema_is_named(pool):
     versions = [version for version, _, _ in MIGRATIONS]
-    assert versions[-1] == 76
+    assert 76 in versions
     assert len(versions) == len(set(versions))
     await verify_migration_ledger(pool)
 

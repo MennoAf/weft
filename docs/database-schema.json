@@ -1,6 +1,6 @@
 {
   "schema": "weft.public-schema-manifest.v1",
-  "migration_head": 76,
+  "migration_head": 89,
   "migration_discovery": {
     "discovery_rule": "weft/db/migrations/vNN_*.py",
     "ordering": "ascending numeric version",
@@ -389,6 +389,11 @@
       "version": 76,
       "description": "durable single-worker ownership and fencing leases",
       "module": "v76_worker_lease"
+    },
+    {
+      "version": 89,
+      "description": "workspace owner and member row policies",
+      "module": "v89_workspace_row_policies"
     }
   ],
   "tables": [
@@ -1248,7 +1253,7 @@
       "purpose": "Workspace membership and identity edges.",
       "ownership_rls": {
         "owner": "workspace membership",
-        "rls": "enabled; service and member policies"
+        "rls": "enabled; owner/member reads and owner writes"
       },
       "export": {
         "included": true,
@@ -1265,7 +1270,7 @@
       "purpose": "Collaborative workspace definitions.",
       "ownership_rls": {
         "owner": "workspace membership",
-        "rls": "enabled; service and member policies"
+        "rls": "enabled; owner/member reads and owner writes"
       },
       "export": {
         "included": true,
