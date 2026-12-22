@@ -17,8 +17,10 @@ from __future__ import annotations
 
 import uuid
 
+import pytest
+
 from weft.auth import current_caller_mode, current_user_id
-from weft.db.connection import acquire, get_db
+from weft.db.connection import _POOLER_POOLS, acquire, get_db
 from weft.models import MemorySource, MemoryType
 from weft.store import upsert_by_topic
 from weft.topic_digest_cache import read_digest, write_digest
@@ -184,36 +186,47 @@ async def test_upsert_update_preserves_existing_provenance(pool):
     assert row["project_facets"] == ["originalproj"]
 
 
-async def test_digest_flip_failure_does_not_lose_the_write(pool, monkeypatch):
-    """The invalidation hook is post-commit hygiene: a DB-level failure in the
-    flip must never roll back (or lose) the memory write itself.
+@pytest.mark.parametrize("transaction_pooler", [False, True], ids=["direct", "pooler-scope"])
+async def test_digest_flip_failure_does_not_lose_the_write(
+    pool, monkeypatch, transaction_pooler,
+):
+    """Exercise a real SQL error in the hook and check the committed write."""
+    attempts = []
+    user_id = _uid()
+    topic = f"flip-failure-{uuid.uuid4().hex[:8]}"
+    content = "Ingest content that must survive a digest-hook failure."
 
-    The patched hook runs a real statement that makes Postgres abort the
-    current transaction on the same connection. With the pre-fix in-transaction
-    placement that abort silently turned the write's COMMIT into a ROLLBACK
-    (asyncpg surfaces no error), so the memory row vanished while the caller
-    saw success. With the post-commit placement the write is already durable
-    and the swallowed failure costs only the flip.
-    """
+    class FailingDigestConnection:
+        def __init__(self, conn):
+            self.conn = conn
 
-    async def _aborting_flip(pool, user_id, tags):
-        conn = get_db(pool)
-        await conn.execute("SELECT 1/0")
-        raise AssertionError("SELECT 1/0 must raise before this line")
+        def transaction(self):
+            return self.conn.transaction()
+
+        def is_in_transaction(self):
+            return self.conn.is_in_transaction()
+
+        async def execute(self, query, *args):
+            assert "UPDATE topic_digests" in query
+            assert args == (user_id, [topic])
+            attempts.append(self.conn.is_in_transaction())
+            await self.conn.execute("SELECT 1 / 0")
 
     monkeypatch.setattr(
-        "weft.topic_digest_cache.mark_stale_for_tags", _aborting_flip
+        "weft.topic_digest_cache.get_db",
+        lambda pool: FailingDigestConnection(get_db(pool)),
     )
+    if transaction_pooler:
+        _POOLER_POOLS.add(id(pool))
+    token = current_user_id.set(user_id)
+    try:
+        result = await _upsert(pool, topic=[topic], content=content)
+    finally:
+        current_user_id.reset(token)
+        if transaction_pooler:
+            _POOLER_POOLS.discard(id(pool))
 
-    result = await _upsert(
-        pool,
-        topic=["flip-failure-topic"],
-        content="Ingest content that must survive a digest-hook failure.",
-    )
-
-    row = await pool.fetchrow("SELECT id, content FROM memories WHERE id = $1", result.id)
-    assert row is not None, (
-        "A digest-flip failure must not roll back the memory write; the row "
-        "must be durable after upsert_by_topic returns."
-    )
-    assert row["content"] == "Ingest content that must survive a digest-hook failure."
+    assert len(attempts) == 1, "The test must actually run the failing digest hook"
+    assert await pool.fetchval(
+        "SELECT content FROM memories WHERE id = $1", result.id,
+    ) == content

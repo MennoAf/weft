@@ -1276,14 +1276,10 @@ async def upsert_by_topic(
                     project_facets=project_facets,
                 )
 
-        # V3 write-invalidation parity with store_memory: flip any cached
-        # digest for these topic tags to stale=True so the next read
-        # regenerates a fresh digest from the written content. This is a
-        # post-commit hygiene hook (same placement as the revise_memory and
-        # quarantine invalidation hooks): a DB error in the flip must never
-        # roll back the memory write, and running it after COMMIT means the
-        # hook's own failure cannot silently doom the transaction. Best
-        # effort: failures are swallowed and logged.
+        # Invalidate cached topic digests after the upsert transaction block.
+        # The connection scope may still own an outer transaction (e.g. on a
+        # transaction pooler); mark_stale_for_tags isolates statement errors
+        # with a savepoint in that case.
         if topic:
             try:
                 from weft.topic_digest_cache import mark_stale_for_tags
