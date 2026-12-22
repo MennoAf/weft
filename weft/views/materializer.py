@@ -57,6 +57,7 @@ from typing import Callable
 import asyncpg
 
 from weft.models import EpisodeTurn, TurnRole
+from weft.schema import SYSTEM_GLOBAL_USER_ID
 from weft.store import get_metadata, set_metadata
 from weft.views.belief_detector import DETECTOR_VERSION, ClaimUpdate
 
@@ -88,8 +89,9 @@ _EPOCH_TURN_ID = ""
 
 # RLS sentinel — the system-wide bypass user_id used for cross-user reads.
 # Must never be used as a write-side user_id (would insert claims owned by
-# the sentinel, bypassing per-user RLS boundaries).
-_RLS_SYSTEM_SENTINEL = "__system_global_zathras__"
+# the sentinel, bypassing per-user RLS boundaries). Aliased to the shared
+# schema constant so the value lives in exactly one place.
+_RLS_SYSTEM_SENTINEL = SYSTEM_GLOBAL_USER_ID
 
 # Allow-list for write-side user_id values.  Matches alphanumeric + underscore
 # + hyphen, 1-64 characters — no shell-special or SQL-special characters.
@@ -618,7 +620,7 @@ async def materialize_pending_turns(
     # for the fetch itself — we'll open per-turn transactions for writes).
     async with pool.acquire() as conn:
         # Use system sentinel so we can see turns across all users.
-        await conn.execute("SET LOCAL app.user_id = '__system_global_zathras__'")
+        await conn.execute(f"SET LOCAL app.user_id = '{SYSTEM_GLOBAL_USER_ID}'")
         rows = await _fetch_pending_turns(
             conn,
             cursor_occurred_at=cursor_occurred_at,
@@ -639,7 +641,7 @@ async def materialize_pending_turns(
 
         # Idempotency check (requirement #1): skip if already processed.
         async with pool.acquire() as conn:
-            await conn.execute("SET LOCAL app.user_id = '__system_global_zathras__'")
+            await conn.execute(f"SET LOCAL app.user_id = '{SYSTEM_GLOBAL_USER_ID}'")
             already_done = await _is_already_processed(conn, turn.id, DETECTOR_VERSION)
 
         if already_done:

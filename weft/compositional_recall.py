@@ -22,6 +22,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from weft.models import Memory, MemoryStatus, MemoryType
+from weft.schema import SYSTEM_GLOBAL_USER_ID
 from weft.structured_recall import (
     LEGACY_ANSWER_STATUS_TO_EVIDENCE,
     LEGACY_ANSWER_STATUS_TO_PLAN,
@@ -713,7 +714,7 @@ async def resolve_recovery_authority(
             # Memory rows do not expose user_id in the canonical model; the
             # authenticated/RLS read itself establishes request ownership.
             canonical_user = _field("user_id", request.user_id)
-            if canonical_user not in {request.user_id, None, "__system_global_zathras__"}:
+            if canonical_user not in {request.user_id, None, SYSTEM_GLOBAL_USER_ID}:
                 rejected[stable_id] = "foreign_user"
                 continue
             canonical_project = _field("project_id")
