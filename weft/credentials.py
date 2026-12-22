@@ -40,6 +40,8 @@ from typing import Literal
 import asyncpg
 from pydantic import BaseModel
 
+from weft.schema import SYSTEM_GLOBAL_USER_ID
+
 logger = logging.getLogger(__name__)
 
 
@@ -57,13 +59,13 @@ LEGACY_ENV_KEY_LABEL = "legacy-env-key"
 _LEGACY_WARN_INTERVAL_SECONDS = 3600  # once per process per hour
 _legacy_last_warned_at: float | None = None
 
-# The RLS bypass sentinel backfilled by migration 36 — the canonical
-# value lives in ``weft/views/materializer.py`` (``_RLS_SYSTEM_SENTINEL``).
-# ``weft_tokens`` is service-role only (no RLS), so the credential helpers
-# must refuse to act under this identity themselves: a token owned by the
-# sentinel would authenticate a caller as system-wide, defeating the
-# per-user boundaries the rest of the schema enforces.
-SYSTEM_SENTINEL_USER_ID = "__system_global_zathras__"
+# The RLS bypass sentinel backfilled by migration 36 — the canonical value
+# is ``weft.schema.SYSTEM_GLOBAL_USER_ID``. ``weft_tokens`` is service-role
+# only (no RLS), so the credential helpers must refuse to act under this
+# identity themselves: a token owned by the sentinel would authenticate a
+# caller as system-wide, defeating the per-user boundaries the rest of the
+# schema enforces.
+SYSTEM_SENTINEL_USER_ID = SYSTEM_GLOBAL_USER_ID
 
 
 def is_usable_owner_identity(user_id: str | None) -> bool:

@@ -1673,9 +1673,10 @@ async def check_contradictions_on_store(
     db = get_db(pool)
     if uid is not None:
         new_row = await db.fetchrow(
-            "SELECT content FROM memories WHERE id = $1 AND (user_id = $2 OR user_id = '__system_global_zathras__')",
+            "SELECT content FROM memories WHERE id = $1 AND (user_id = $2 OR user_id = $3)",
             memory_id,
             uid,
+            SYSTEM_GLOBAL_USER_ID,
         )
     else:
         new_row = await db.fetchrow("SELECT content FROM memories WHERE id = $1", memory_id)
