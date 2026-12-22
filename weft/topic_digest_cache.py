@@ -163,30 +163,25 @@ async def mark_stale_for_tags(
     (no alias resolution needed — the digest is keyed by the same topic
     string the memory uses).
 
-    Uses get_db(pool) so when called inside an acquire() context the flip
-    runs on the SAME connection/transaction as the memory write — satisfying
-    the "same transaction boundary" requirement from done_when (3).
-
-    Errors are swallowed with a warning log.  This is intentional:
-      - "within same transaction boundary" is the *happy path*.
-      - "best-effort non-raising" is the *safety guarantee*.
-    The design resolves the tension by doing the stale flip on the same
-    connection (atomic with the memory write when inside acquire()), but
-    wrapping in try/except so a DB error here never aborts the memory write.
+    Reuses the scoped connection when available. Inside an existing
+    transaction, a savepoint isolates statement errors so logging and
+    swallowing them does not leave the caller's transaction aborted.
     """
     if not tags:
         return
+    query = """
+        UPDATE topic_digests
+           SET stale = true
+         WHERE user_id = $1
+           AND topic = ANY($2::text[])
+    """
     try:
-        await get_db(pool).execute(
-            """
-            UPDATE topic_digests
-               SET stale = true
-             WHERE user_id = $1
-               AND topic = ANY($2::text[])
-            """,
-            user_id,
-            tags,
-        )
+        db = get_db(pool)
+        if db is not pool and db.is_in_transaction():
+            async with db.transaction():
+                await db.execute(query, user_id, tags)
+        else:
+            await db.execute(query, user_id, tags)
     except Exception as exc:
         logger.warning(
             "mark_stale_for_tags failed (user=%s tags=%r): %s",
