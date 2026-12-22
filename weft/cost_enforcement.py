@@ -374,7 +374,7 @@ async def _run_tick(
     sorted_thresholds = sorted(config.thresholds, key=lambda t: t.pct_used)
     crossed: CostThreshold | None = None
     for band in sorted_thresholds:
-        if status.pct_used >= band.pct_used:
+        if status.crosses_threshold(band.pct_used):
             crossed = band
     if crossed is None:
         # Below the lowest band — still record state so primer can show
@@ -479,6 +479,7 @@ async def _run_tick(
                     pool,
                     metrics={"cost_pct_used": status.pct_used},
                     user_id=user_id,
+                    cost_threshold_crossed=status.crosses_threshold,
                 )
             except Exception:
                 logger.exception(

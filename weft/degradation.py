@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 import asyncpg
@@ -369,6 +370,7 @@ async def update_degradation_state(
     metrics: dict[str, float | int],
     project_id: str | None = None,
     user_id: str | None = None,
+    cost_threshold_crossed: Callable[[float], bool] | None = None,
 ) -> list[dict]:
     """Evaluate current metrics against active degradation policies.
 
@@ -395,7 +397,7 @@ async def update_degradation_state(
     triggered: list[dict] = []
 
     for policy in active:
-        match = _evaluate_condition(policy, metrics)
+        match = _evaluate_condition(policy, metrics, cost_threshold_crossed=cost_threshold_crossed)
         if match is None:
             continue
 
@@ -423,6 +425,8 @@ async def update_degradation_state(
 def _evaluate_condition(
     policy: DegradationPolicy,
     metrics: dict[str, float | int],
+    *,
+    cost_threshold_crossed: Callable[[float], bool] | None = None,
 ) -> str | None:
     """Check if a policy's condition is met by the current metrics.
 
@@ -458,7 +462,14 @@ def _evaluate_condition(
     elif tt == DegradationTriggerType.cost_breach:
         threshold_pct = c.get("pct_used", 100.0)
         current = metrics.get("cost_pct_used")
-        if current is not None and current >= threshold_pct:
+        if current is None:
+            return None
+        crossed = (
+            cost_threshold_crossed(threshold_pct)
+            if cost_threshold_crossed is not None
+            else current >= threshold_pct
+        )
+        if crossed:
             return f"cost_pct_used {current:.1f} >= pct_used {threshold_pct:.1f}"
 
     return None

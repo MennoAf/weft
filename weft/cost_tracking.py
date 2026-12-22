@@ -10,11 +10,14 @@ import json
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from enum import Enum
+from fractions import Fraction
+from math import isfinite
 from typing import Any
 
 import asyncpg
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, PrivateAttr
 
 from weft.db.connection import get_db
 from weft.models import _now, _weft_id
@@ -82,6 +85,7 @@ class CostSummary(BaseModel):
     total_cost_usd: float = 0.0
     window_start: datetime | None = None
     window_end: datetime | None = None
+    _decimal_total: Decimal | None = PrivateAttr(default=None)
 
     def to_dict(self) -> dict[str, Any]:
         return self.model_dump(mode="json")
@@ -95,6 +99,13 @@ class BudgetStatus(BaseModel):
     within_budget: bool
     pct_used: float  # 0.0 to 100.0+
     remaining_usd: float
+    _exact_pct: Fraction | None = PrivateAttr(default=None)
+
+    def crosses_threshold(self, threshold: float) -> bool:
+        """Compare before rounding the percentage for the API."""
+        if self._exact_pct is None or not isfinite(threshold):
+            return self.pct_used >= threshold
+        return self._exact_pct >= Fraction(str(threshold))
 
     def to_dict(self) -> dict[str, Any]:
         d = self.model_dump(mode="json")
@@ -178,6 +189,7 @@ async def get_cost_summary(
     project_id: str | None = None,
     user_id: str | None = None,
     scope_to_user: bool = False,
+    _for_budget: bool = False,
 ) -> CostSummary:
     """Aggregate cost entries over a time window.
 
@@ -226,23 +238,32 @@ async def get_cost_summary(
 
     where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
+    # REAL sums accumulate in float32. For budgets, sum the stored rows'
+    # decimal representations instead; do not round the accumulated total.
+    # This cannot recover precision already lost when a row was written.
+    cost_expression = "estimated_cost_usd::text::numeric" if _for_budget else "estimated_cost_usd"
     db = get_db(pool)
-    row = await db.fetchrow(
-        f"""
+    query = f"""
         SELECT
             count(*) as total_entries,
             coalesce(sum(input_tokens), 0) as total_input_tokens,
             coalesce(sum(output_tokens), 0) as total_output_tokens,
             coalesce(sum(total_tokens), 0) as total_tokens,
-            coalesce(sum(estimated_cost_usd), 0) as total_cost_usd,
+            coalesce(sum({cost_expression}), 0) as total_cost_usd,
             min(created_at) as window_start,
             max(created_at) as window_end
         FROM cost_entries
         {where}
-        """,
-        *params,
-    )
-    return CostSummary(
+        """
+    if _for_budget:
+        if db is pool:
+            async with pool.acquire() as conn:
+                row = await _fetch_budget_summary(conn, query, params)
+        else:
+            row = await _fetch_budget_summary(db, query, params)
+    else:
+        row = await db.fetchrow(query, *params)
+    summary = CostSummary(
         total_entries=row["total_entries"],
         total_input_tokens=row["total_input_tokens"],
         total_output_tokens=row["total_output_tokens"],
@@ -251,6 +272,20 @@ async def get_cost_summary(
         window_start=row["window_start"],
         window_end=row["window_end"],
     )
+    if _for_budget:
+        summary._decimal_total = row["total_cost_usd"]
+    return summary
+
+
+async def _fetch_budget_summary(conn, query, params):
+    # Pin PostgreSQL's shortest round-trip REAL rendering for this snapshot.
+    # Restore the previous setting even inside a caller-owned transaction.
+    async with conn.transaction():
+        previous = await conn.fetchval("SHOW extra_float_digits")
+        await conn.execute("SET LOCAL extra_float_digits = 1")
+        row = await conn.fetchrow(query, *params)
+        await conn.fetchval("SELECT set_config('extra_float_digits', $1, true)", previous)
+        return row
 
 
 async def check_budget(
@@ -276,17 +311,35 @@ async def check_budget(
         since=today_start,
         user_id=user_id,
         scope_to_user=scope_to_user,
+        _for_budget=True,
     )
     spent = summary.total_cost_usd
-    pct = (spent / daily_limit_usd * 100) if daily_limit_usd > 0 else 0.0
+    decimal_spent = summary._decimal_total
+    decimal_limit = Decimal(str(daily_limit_usd))
+    exact_pct = None
+    if decimal_spent is not None and decimal_spent.is_finite() and decimal_limit.is_finite():
+        if decimal_limit > 0:
+            exact_pct = Fraction(decimal_spent) * 100 / Fraction(decimal_limit)
+            pct = float(decimal_spent * 100 / decimal_limit)
+        else:
+            exact_pct = Fraction(0)
+            pct = 0.0
+        within_budget = decimal_spent <= decimal_limit
+        remaining = float(max(Decimal(0), decimal_limit - decimal_spent))
+    else:
+        pct = (spent / daily_limit_usd * 100) if daily_limit_usd > 0 else 0.0
+        within_budget = spent <= daily_limit_usd
+        remaining = max(0.0, daily_limit_usd - spent)
 
-    return BudgetStatus(
+    status = BudgetStatus(
         daily_limit_usd=daily_limit_usd,
         daily_spent_usd=spent,
-        within_budget=spent <= daily_limit_usd,
+        within_budget=within_budget,
         pct_used=pct,
-        remaining_usd=max(0.0, daily_limit_usd - spent),
+        remaining_usd=remaining,
     )
+    status._exact_pct = exact_pct
+    return status
 
 
 @dataclass
