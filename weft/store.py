@@ -1535,16 +1535,27 @@ async def apply_reask_feedback(
         (successful) re-ask, which we want to boost since it was the right
         answer all along.
 
-    This function is IDEMPOTENT: it claims the miss row atomically before
-    boosting the EMA, so scheduler retries and partial failures cannot
-    double-boost the usefulness score.
+    This function is IDEMPOTENT and ATOMIC: the miss-row claim and the EMA
+    boost commit in a single transaction, so a crash or boost failure cannot
+    strand a claim — the row stays unclaimed and a scheduler retry can claim
+    and boost again.  The claim's ``is_reask_miss`` FALSE->TRUE flip still
+    guarantees concurrent callers cannot double-boost: a losing transaction's
+    claim UPDATE re-evaluates the WHERE clause after the winner commits and
+    affects 0 rows.
 
-    Steps:
+    Steps (one transaction on one RLS-scoped connection):
     1. Atomically claim the row by flipping ``is_reask_miss`` from FALSE to
-       TRUE in a single UPDATE.  If 0 rows are affected (already processed,
-       or concurrent claim won), return ``None`` immediately — no EMA boost.
-    2. Only when the claim affects exactly 1 row: call ``record_feedback`` to
-       apply the EMA boost to ``satisfying_memory_id``.
+       TRUE.  If 0 rows are affected (already processed, or concurrent claim
+       won), return ``None`` immediately — no EMA boost.
+    2. Read the claimed row's ``query_text``/``user_id`` for the replay
+       enqueue, then boost the satisfying memory through ``record_feedback``
+       (same connection via ``acquire()`` idempotence; the nested
+       ``transaction()`` becomes a savepoint).  A missing memory raises
+       ``ValueError`` and rolls the claim back with it.
+    3. After the transaction commits, enqueue a replay for the implicated
+       episode(s).  This slow I/O deliberately runs outside the transaction;
+       enqueue failures are logged and counted, never aborting the applied
+       feedback.
 
     Returns:
       * The ``record_feedback`` result dict (with ``usefulness_score`` after
@@ -1554,32 +1565,45 @@ async def apply_reask_feedback(
     Errors are NOT swallowed — this runs in a scheduler context where the
     caller wraps in try/except per-pair.
     """
-    # 1. Atomically claim the miss row.  The WHERE clause guarantees this
-    #    only affects an unprocessed row; asyncpg returns a status string
-    #    like 'UPDATE 1' or 'UPDATE 0'.
-    status = await get_db(pool).execute(
-        """
-        UPDATE weft_recall_queries
-        SET is_reask_miss = TRUE,
-            reask_satisfying_memory_id = $2
-        WHERE query_id = $1
-          AND is_reask_miss = FALSE
-        """,
-        missed_query_id,
-        satisfying_memory_id,
-    )
+    async with acquire(pool) as conn:
+        async with conn.transaction():
+            # 1. Claim the miss row.  The WHERE clause guarantees this only
+            #    affects an unprocessed row; asyncpg returns a status string
+            #    like 'UPDATE 1' or 'UPDATE 0'.
+            status = await conn.execute(
+                """
+                UPDATE weft_recall_queries
+                SET is_reask_miss = TRUE,
+                    reask_satisfying_memory_id = $2
+                WHERE query_id = $1
+                  AND is_reask_miss = FALSE
+                """,
+                missed_query_id,
+                satisfying_memory_id,
+            )
 
-    if status != "UPDATE 1":
-        # Already processed or row not found — idempotent no-op.
-        return None
+            if status != "UPDATE 1":
+                # Already processed or row not found — idempotent no-op.
+                return None
 
-    # 2. Fetch the query_text and user_id from the now-claimed row so we can
-    #    enqueue a replay for the implicated episode(s).  The row is guaranteed
-    #    to exist because we just updated it; a None result would be a bug.
-    claimed_row = await get_db(pool).fetchrow(
-        "SELECT query_text, user_id FROM weft_recall_queries WHERE query_id = $1",
-        missed_query_id,
-    )
+            # 2. The claimed row is guaranteed to exist (we just updated it);
+            #    a None result would be a bug.  Read it now, use it for the
+            #    post-commit replay enqueue.
+            claimed_row = await conn.fetchrow(
+                "SELECT query_text, user_id FROM weft_recall_queries WHERE query_id = $1",
+                missed_query_id,
+            )
+
+            # Boost inside the same transaction so claim and boost commit or
+            # roll back together.  acquire() is idempotent and yields this
+            # same connection.
+            result = await record_feedback(pool, satisfying_memory_id, helpful=True)
+
+    # 3. Post-commit replay enqueue — slow I/O stays outside the transaction.
+    #    Enqueue failures must not abort the applied feedback: log at warning
+    #    level so observability is preserved, and bump the aggregate counter
+    #    so a persistently-broken enqueue is visible in weft_check_health,
+    #    not just buried per-occurrence in logs.
     if claimed_row is not None:
         from weft.replay import enqueue_replay_on_miss  # late import: avoids circular dep
 
@@ -1590,10 +1614,6 @@ async def apply_reask_feedback(
                 user_id=claimed_row["user_id"],
             )
         except Exception as exc:
-            # Enqueue failures must not abort the EMA boost — the two operations
-            # are independent.  Log at warning level so observability is preserved,
-            # and bump the aggregate counter so a persistently-broken enqueue is
-            # visible in weft_check_health, not just buried per-occurrence in logs.
             logger.warning(
                 "apply_reask_feedback: enqueue_replay_on_miss failed "
                 "(query_id=%s): %s",
@@ -1604,8 +1624,7 @@ async def apply_reask_feedback(
 
             await increment_counter(pool, COUNTER_REPLAY_ENQUEUE_FAILED)
 
-    # 3. Fresh claim: boost the satisfying memory via the existing EMA path.
-    return await record_feedback(pool, satisfying_memory_id, helpful=True)
+    return result
 
 
 # --- Relationships ---

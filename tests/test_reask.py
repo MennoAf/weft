@@ -801,6 +801,64 @@ class TestReaskFeedbackIntegration:
             f"after call 1 = {score_after_call1}, after call 2 = {score_after_call2}"
         )
 
+    async def test_boost_failure_rolls_back_claim(self, pool):
+        """Regression (issue #28 / LT-weftpublic-0006): a boost failure after
+        the claim must NOT strand the claim.
+
+        The miss-row claim and the EMA boost commit in one transaction, so
+        when the boost raises (missing memory here), the row stays unclaimed
+        and a retry with a valid memory id can still apply the feedback.
+
+        On the pre-fix claim-then-boost ordering the claim committed first;
+        the ValueError below left the row stamped is_reask_miss=TRUE, and the
+        retry returned None with the boost permanently lost.
+        """
+        from weft.models import MemoryCreate, MemoryType
+        from weft.store import apply_reask_feedback, get_memory, log_recall_query, store_memory
+
+        mem = await store_memory(
+            pool,
+            MemoryCreate(
+                type=MemoryType.fact,
+                content="Feedback retries reapply the boost after failures",
+                topic=["reliability"],
+                confidence=0.8,
+            ),
+        )
+        initial_score = (await get_memory(pool, mem.id)).usefulness_score
+
+        await log_recall_query(
+            pool, tool_name="recall", query_text="how do feedback retries behave"
+        )
+        rows = await pool.fetch(
+            "SELECT query_id FROM weft_recall_queries "
+            "WHERE query_text = 'how do feedback retries behave'"
+        )
+        assert len(rows) == 1
+        missed_query_id = rows[0]["query_id"]
+
+        # The boost target does not exist: record_feedback raises ValueError.
+        with pytest.raises(ValueError):
+            await apply_reask_feedback(pool, missed_query_id, "weft-missing000000000000000000")
+
+        # The failed attempt must not have persisted the claim...
+        miss_row = await pool.fetchrow(
+            "SELECT is_reask_miss FROM weft_recall_queries WHERE query_id = $1",
+            missed_query_id,
+        )
+        assert miss_row["is_reask_miss"] is False, (
+            "A failed boost must roll the claim back so a retry can reapply "
+            "the feedback; a stranded claim loses the boost permanently."
+        )
+
+        # ...so the scheduler retry with a valid memory id succeeds.
+        result = await apply_reask_feedback(pool, missed_query_id, mem.id)
+        assert result is not None
+        assert result["usefulness_score"] > initial_score
+
+        updated = await get_memory(pool, mem.id)
+        assert updated.usefulness_score > initial_score
+
     async def test_get_recent_recall_queries_excludes_already_stamped(self, pool):
         """get_recent_recall_queries should not return rows already marked as misses.
 
