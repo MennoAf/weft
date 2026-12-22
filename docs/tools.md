@@ -44,7 +44,9 @@ Store the supplied content verbatim; this tool does not summarize or rewrite it.
 
 ### `weft_recall`
 
-Retrieve memories by semantic query. Results include `similarity`, `confidence`, and `relevance_score` for trust assessment.
+Search for memories by meaning, keywords, or both. Normal belief recall preserves the order returned by the selected search mode: vector similarity, keyword rank, or hybrid reciprocal rank fusion. It does not apply the composite score used by `weft_context` to prioritize memories for a limited token budget.
+
+Belief results include `similarity`, `confidence`, and a `relevance_score` that combines similarity, confidence, and usefulness for display. Neither that score nor usefulness feedback directly changes normal belief recall order. Usefulness can affect which memories `weft_context` selects for its token budget.
 
 | Parameter | Type | Default | Description |
 |-----------|------|---------|-------------|
