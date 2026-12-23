@@ -6,11 +6,38 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.0]
+
+Weft 1.0.0 is the first stable release. It makes memory updates safer, improves recall routing and counts, and tightens access controls.
+
+### Upgrade notes
+
+- **Restricted hosted deployments:** Have the database owner apply migration v89 before starting the upgraded runtime in `WEFT_MIGRATION_MODE=verify`. Check runtime role privileges using the [database migration guide](docs/database-schema.md). Publishing the release does not run production migrations.
+- **Supabase:** JWT validation now checks the audience. The default is `authenticated`; set `SUPABASE_JWT_AUDIENCE` if your tokens use a different audience. (#29)
+
 ### Fixed
 
-- When `weft_remember` revises a near duplicate, it now saves a new version instead of overwriting the original. A revision awaiting review leaves the previous version available for recall. Concurrent edits cannot silently replace a newer version (#11, part of #28).
+- **Memory edits and embeddings:** Memory edits and code ingest keep embeddings up to date. Revisions preserve version history, keep the previous version available for recall while an update awaits review, and prevent concurrent edits from silently overwriting a newer version. (#31, #34, #35)
+- **Recall routing and counts:** Common words are less likely to send ordinary questions into dialogue recall, and match counts respect project and user scope. (#32, #36)
+- **Repeat-query tracking:** Expired queries no longer interfere with repeat-query matching. Failed memory boosts can be retried without leaving partial updates behind. (#33, #43)
+- **Consolidation:** Older memories are processed in batches, deduplication preserves distinct facts, and retries are scheduled separately for each owner. (#37, #38, #39)
+- **Topic ingest:** Topic-based ingest records provenance, runs review checks, and normalizes project facets. If invalidating a stale topic digest fails, the saved memory is no longer rolled back. (#45, #46)
+- **Database overhead:** Direct connections no longer keep transactions open across slow recall or ingest work. Token last-used timestamps refresh at most once per token every five minutes instead of on every request. (#40, #41)
+- **Budget checks:** Scheduled checks stay scoped to their configured owners and handle rounding at spend limits. (#30, #48)
 
-- Agent-gating is no longer limited to the credential tools: the 13 operator-only control-plane writes (`weft_autonomy_set`, `weft_autonomy_calibrate`, `weft_calibrate`, `weft_degradation_set`, `weft_alert_create/dismiss/suppress/unsuppress`, `weft_trigger_delete/fire`, and workspace create/add/remove member) now refuse agent-mode callers before any side effect, and `weft_board_act` cannot delegate them. The operator-only surface, trust model, and residual paths are documented in `docs/operator-permissions.md` (GitHub issue #25).
+### Security
+
+- **MCP access controls:** Authenticated supervisors can manage only their own tokens through MCP. Agent-mode callers cannot run [operator-only actions](docs/operator-permissions.md), directly or through `weft_board_act`. (#29, #30)
+- **Workspace permissions:** Database row-level policies enforce member visibility and owner-only membership changes under restricted roles. Workspace creation and initial owner setup are atomic. (#49)
+
+### Deprecated
+
+- `weft_up_next` remains available as a deprecated alias for `weft_board`.
+
+### Docs and maintenance
+
+- The tool reference now distinguishes recall order, displayed relevance scores, and context-selection scores. This documentation change does not alter recall behavior. (#47)
+- Fixed a microsecond rounding flake in half-life tests and consolidated the shared constant for system-owned rows. (#42, #44)
 
 ## [1.0.0rc2] - 2026-11-01
 
