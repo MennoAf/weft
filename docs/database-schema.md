@@ -2,7 +2,7 @@
 
 This is the GitHub-readable companion to [`docs/database-schema.json`](database-schema.json), the machine-readable public-schema manifest. It describes the **52 public tables** currently represented by the manifest: **11 exported** tables and **41 excluded** tables. The manifest is the inventory authority; this guide explains the boundaries a maintainer needs to understand without connecting to a database.
 
-The manifest's migration head is **v76** at the time this guide was written. That is execution-time information, not a promise that a future checkout or installation has the same head. Refresh both the manifest and this guide's review when an additive migration lands.
+The manifest's migration head is **v89** at the time this guide was written. That is execution-time information, not a promise that a future checkout or installation has the same head. Refresh both the manifest and this guide's review when an additive migration lands.
 
 ## Table groups
 
