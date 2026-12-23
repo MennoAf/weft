@@ -12,8 +12,9 @@ Permission model (v1, intentionally minimal):
   ``remove_member`` in v1. A v2 pass can promote any ``admin`` member.
 - ``list_workspaces_for_user`` returns workspaces the caller is a member of.
 
-The server-role RLS policies on these two tables are ``USING true`` (see
-migration 35), so we enforce permission at the app layer here.
+Database row policies also enforce owner/member visibility and owner-only
+membership changes for the restricted runtime role. Keep these application
+checks for clear errors and for owner-managed installations.
 """
 
 from __future__ import annotations
@@ -26,7 +27,7 @@ from typing import Any
 
 import asyncpg
 
-from weft.db.connection import get_db
+from weft.db.connection import acquire, get_db
 from weft.models import Workspace, WorkspaceMember
 
 logger = logging.getLogger(__name__)
@@ -49,28 +50,27 @@ async def create_workspace(
     now = datetime.now(timezone.utc)
     md = metadata or {}
 
-    db = get_db(pool)
-    await db.execute(
-        """
-        INSERT INTO workspaces (
-            id, name, description, created_by, metadata,
-            created_at, updated_at
-        ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6)
-        """,
-        ws_id, name, description, created_by, json.dumps(md), now,
-    )
-
-    await db.execute(
-        """
-        INSERT INTO workspace_members (
-            workspace_id, member_identity, role, added_by, added_at
-        ) VALUES ($1, $2::jsonb, 'admin', $3, $4)
-        """,
-        ws_id,
-        json.dumps({"kind": "local_user", "user_id": created_by}),
-        created_by,
-        now,
-    )
+    async with acquire(pool) as conn, conn.transaction():
+        await conn.execute(
+            """
+            INSERT INTO workspaces (
+                id, name, description, created_by, metadata,
+                created_at, updated_at
+            ) VALUES ($1, $2, $3, $4, $5::jsonb, $6, $6)
+            """,
+            ws_id, name, description, created_by, json.dumps(md), now,
+        )
+        await conn.execute(
+            """
+            INSERT INTO workspace_members (
+                workspace_id, member_identity, role, added_by, added_at
+            ) VALUES ($1, $2::jsonb, 'admin', $3, $4)
+            """,
+            ws_id,
+            json.dumps({"kind": "local_user", "user_id": created_by}),
+            created_by,
+            now,
+        )
 
     return Workspace(
         id=ws_id,

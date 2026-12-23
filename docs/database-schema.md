@@ -2,7 +2,7 @@
 
 This is the GitHub-readable companion to [`docs/database-schema.json`](database-schema.json), the machine-readable public-schema manifest. It describes the **52 public tables** currently represented by the manifest: **11 exported** tables and **41 excluded** tables. The manifest is the inventory authority; this guide explains the boundaries a maintainer needs to understand without connecting to a database.
 
-The manifest's migration head is **v76** at the time this guide was written. That is execution-time information, not a promise that a future checkout or installation has the same head. Refresh both the manifest and this guide's review when an additive migration lands.
+The manifest's migration head is **v89** at the time this guide was written. That is execution-time information, not a promise that a future checkout or installation has the same head. Refresh both the manifest and this guide's review when an additive migration lands.
 
 ## Table groups
 
@@ -20,8 +20,8 @@ The table names below are grouped by the manifest's `category`. Each row gives t
 | `memory_relationships` | Directed relationships between memories. | user scope; enabled, sentinel or user policies | included | read-write, scoped CRUD |
 | `modes` | Named retrieval personas and weight overrides. | user scope; enabled, scoped CRUD | included | read-write, scoped CRUD |
 | `trackers` | Open-loop tracker state and nudges. | user/project scope; enabled, scoped CRUD | included | read-write, scoped CRUD |
-| `workspace_members` | Workspace membership and identity edges. | workspace membership; enabled, service and member policies | included | read-write, service/member policies |
-| `workspaces` | Collaborative workspace definitions. | workspace membership; enabled, service and member policies | included | read-write, service/member policies |
+| `workspace_members` | Workspace membership and identity edges. | owner/member visibility | included | owners manage membership |
+| `workspaces` | Collaborative workspace definitions. | owner/member visibility | included | authenticated creators insert their own workspaces |
 
 ### Continuity and relationship data (7)
 
@@ -98,11 +98,13 @@ The database owner/operator is a separate authority. That owner creates extensio
 
 These are boundaries, not production connection instructions. Configure the database and credentials through the normal environment/configuration mechanisms described in [`docs/configuration.md`](configuration.md); never paste a credential or a connection value into this guide, an issue, or a commit.
 
+Workspace row policies preserve owner and member reads, including shared memories. Restricted runtime roles need `SELECT` on both workspace tables. Workspace creation and membership changes still pass through the application’s authorization checks. Apply the workspace policy migration as the role that owns both workspace tables (or an authorized migration role that can bypass their row policies); the policy helper reads membership without recursively applying workspace policies.
+
 ## Owner-managed migrations
 
 Migrations are **append-only** Python modules under `weft/db/migrations/`. Discovery imports only sibling files matching `vNN_*.py`, orders them by ascending numeric version, rejects duplicate versions, and collects each module's `(version, description, sql)` tuple. To add schema, add the next numbered migration; do not edit an applied migration, rewrite the ledger, or change history in place.
 
-The current manifest head is **v76** at execution time. It records the discovered migration descriptions, but it is not a substitute for running the refresh/check workflow against a new checkout. The owner-managed process applies pending DDL under the migration runner's advisory lock and records it in `public.schema_migrations`. The restricted runtime instead verifies that the ledger exactly matches the discovered code set and fails closed when versions are missing or unknown. No production database is changed by this documentation.
+The current manifest head is **v89** at execution time. It records the discovered migration descriptions, but it is not a substitute for running the refresh/check workflow against a new checkout. The owner-managed process applies pending DDL under the migration runner's advisory lock and records it in `public.schema_migrations`. The restricted runtime instead verifies that the ledger exactly matches the discovered code set and fails closed when versions are missing or unknown. No production database is changed by this documentation.
 
 A normal startup in a local owner-managed installation may use apply mode. A restricted hosted runtime should use verify mode after the owner has migrated the database. This separation prevents startup code from silently becoming a schema administrator and makes migration ownership auditable.
 

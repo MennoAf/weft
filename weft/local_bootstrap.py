@@ -43,9 +43,8 @@ _RUNTIME_TABLE_PRIVILEGES: dict[str, tuple[str, ...]] = {
     "behaviors": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "episodes": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "episode_memories": ("SELECT", "INSERT", "UPDATE", "DELETE"),
-    # Workspace management is a direct MCP runtime caller; its policies are
-    # intentionally service-shaped, so keep the exception explicit.
-    "workspaces": ("SELECT", "INSERT", "UPDATE", "DELETE"),
+    # Workspace creation and member-scoped reads are direct MCP operations.
+    "workspaces": ("SELECT", "INSERT"),
     "workspace_members": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "entities": ("SELECT", "INSERT", "UPDATE", "DELETE"),
     "entity_mentions": ("SELECT", "INSERT", "UPDATE", "DELETE"),
