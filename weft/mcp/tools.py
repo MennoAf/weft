@@ -5366,6 +5366,11 @@ async def weft_cost_record(
         return _db_error_response("weft_cost_record", e)
 
 
+# weft issue #26: the default summary window keeps the aggregate bounded as
+# cost_entries grows; full-history scans require an explicit opt-in.
+DEFAULT_COST_SUMMARY_WINDOW_DAYS = 30
+
+
 @mcp.tool()
 async def weft_cost_summary(
     ctx: Context,
@@ -5373,10 +5378,15 @@ async def weft_cost_summary(
     until: str | None = None,
     entry_type: str | None = None,
     project_id: str | None = None,
+    all_time: bool = False,
 ) -> dict:
     """Get aggregated cost summary over a time window.
 
-    since/until: ISO8601 datetime strings (optional, defaults to all time).
+    since/until: ISO8601 datetime strings (optional; since defaults to the
+    start of the last 30 days so the aggregate stays bounded as the
+    cost_entries table grows — pass an explicit since for a custom window).
+    all_time: set true to aggregate the entire table instead of the default
+    30-day window; cannot be combined with since.
     entry_type: optional filter — 'session', 'task', or 'tool_call'.
     project_id: optional filter by project."""
     try:
@@ -5387,9 +5397,18 @@ async def weft_cost_summary(
         type_enum = None
 
         if since is not None:
+            if all_time:
+                return _input_error_response(
+                    "weft_cost_summary",
+                    ValueError("all_time=true cannot be combined with an explicit since"),
+                )
             since_dt = datetime.fromisoformat(since)
             if since_dt.tzinfo is None:
                 since_dt = since_dt.replace(tzinfo=timezone.utc)
+        elif not all_time:
+            since_dt = datetime.now(timezone.utc) - timedelta(
+                days=DEFAULT_COST_SUMMARY_WINDOW_DAYS
+            )
 
         if until is not None:
             until_dt = datetime.fromisoformat(until)

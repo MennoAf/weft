@@ -6,6 +6,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Cost summary tool:** `weft_cost_summary` now defaults to the last 30 days instead of all time, keeping the aggregate bounded as the cost table grows. Pass an explicit `since` for a custom window or `all_time=true` for the entire table. (#26)
+
 ## [1.0.0]
 
 Weft 1.0.0 is the first stable release. It makes memory updates safer, improves recall routing and counts, and tightens access controls.

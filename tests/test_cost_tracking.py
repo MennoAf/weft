@@ -439,6 +439,62 @@ class TestCostSummaryTool:
         assert result["total_entries"] >= 1
         assert result["total_tokens"] >= 1000
 
+    async def _insert_at(self, pool, *, days_ago: float, total_tokens: int) -> None:
+        """Backdate a row via raw SQL because record_cost stamps now()."""
+        ts = datetime.now(timezone.utc) - timedelta(days=days_ago)
+        await pool.execute(
+            """
+            INSERT INTO cost_entries (
+                id, entry_type, total_tokens, estimated_cost_usd, metadata,
+                created_at, user_id
+            )
+            VALUES (
+                $1, 'session', $2, 0.0, '{}'::jsonb, $3,
+                nullif(current_setting('app.user_id', true), '')
+            )
+            """,
+            f"weft-cost-window-{days_ago}",
+            total_tokens,
+            ts,
+        )
+
+    @pytest.mark.asyncio
+    async def test_default_window_excludes_old_entries(self, ctx, pool):
+        from weft.mcp.tools import weft_cost_summary
+
+        await self._insert_at(pool, days_ago=40, total_tokens=100)
+
+        result = await weft_cost_summary(ctx)
+        assert result["total_entries"] == 0
+
+    @pytest.mark.asyncio
+    async def test_all_time_includes_old_entries(self, ctx, pool):
+        from weft.mcp.tools import weft_cost_summary
+
+        await self._insert_at(pool, days_ago=40, total_tokens=100)
+
+        result = await weft_cost_summary(ctx, all_time=True)
+        assert result["total_entries"] == 1
+        assert result["total_tokens"] == 100
+
+    @pytest.mark.asyncio
+    async def test_explicit_since_overrides_default_window(self, ctx, pool):
+        from weft.mcp.tools import weft_cost_summary
+
+        await self._insert_at(pool, days_ago=40, total_tokens=100)
+
+        result = await weft_cost_summary(ctx, since="2000-01-01T00:00:00Z")
+        assert result["total_entries"] == 1
+
+    @pytest.mark.asyncio
+    async def test_all_time_conflicts_with_since(self, ctx):
+        from weft.mcp.tools import weft_cost_summary
+
+        result = await weft_cost_summary(
+            ctx, since="2020-01-01T00:00:00Z", all_time=True
+        )
+        assert "error" in result
+
 
 class TestBudgetCheckTool:
     @pytest.mark.asyncio
