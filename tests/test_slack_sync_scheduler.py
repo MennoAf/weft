@@ -50,7 +50,7 @@ class TestSlackSyncLoop:
             # Import inside patch context so the lazy import picks up the mock
             with patch("weft.slack.sync.sync_slack_sdk", mock_sync):
                 with pytest.raises(asyncio.CancelledError):
-                    await slack_sync_loop(mock_pool, interval=300)
+                    await slack_sync_loop(lambda: mock_pool, interval=300)
 
         assert mock_sync.call_count == 2
         # Both calls should use the pool and token
@@ -72,7 +72,7 @@ class TestSlackSyncLoop:
             caplog.at_level(logging.ERROR),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await slack_sync_loop(mock_pool, interval=300)
+                await slack_sync_loop(lambda: mock_pool, interval=300)
 
         assert mock_sync.call_count == 2
         assert any("slack_sync.error" in r.message for r in caplog.records)
@@ -92,7 +92,7 @@ class TestSlackSyncLoop:
             import os
             old = os.environ.pop("SLACK_BOT_TOKEN", None)
             try:
-                await slack_sync_loop(mock_pool, interval=300)
+                await slack_sync_loop(lambda: mock_pool, interval=300)
             finally:
                 if old is not None:
                     os.environ["SLACK_BOT_TOKEN"] = old
@@ -116,7 +116,7 @@ class TestSlackSyncLoop:
         ):
             old = os.environ.pop("WEFT_DEFAULT_USER_ID", None)
             try:
-                await slack_sync_loop(mock_pool, interval=300)
+                await slack_sync_loop(lambda: mock_pool, interval=300)
             finally:
                 if old is not None:
                     os.environ["WEFT_DEFAULT_USER_ID"] = old
@@ -144,7 +144,7 @@ class TestSlackSyncLoop:
             patch("asyncio.sleep", side_effect=mock_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await slack_sync_loop(mock_pool, interval=300)
+                await slack_sync_loop(lambda: mock_pool, interval=300)
 
         assert call_order == ["sync", "sleep"]
 
@@ -165,7 +165,7 @@ class TestSlackSyncLoop:
             patch("asyncio.sleep", side_effect=capture_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await slack_sync_loop(mock_pool, interval=5)  # way too low
+                await slack_sync_loop(lambda: mock_pool, interval=5)  # way too low
 
         assert sleep_intervals[0] >= _MIN_SYNC_INTERVAL
 
@@ -186,6 +186,6 @@ class TestSlackSyncLoop:
             patch("asyncio.sleep", side_effect=capture_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await slack_sync_loop(mock_pool, interval=interval)
+                await slack_sync_loop(lambda: mock_pool, interval=interval)
 
         assert sleep_intervals[0] == interval

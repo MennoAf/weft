@@ -7,12 +7,14 @@ import logging
 import ssl
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from typing import AsyncIterator, Union
+from typing import AsyncIterator, Callable, Union
 
 import asyncpg
 
 from weft.auth import current_user_id
 from weft.config import WeftConfig
+
+PoolGetter = Callable[[], asyncpg.Pool]
 
 logger = logging.getLogger(__name__)
 

@@ -22,7 +22,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 async def _run_one_iteration(coro_fn, pool, **kwargs):
     """Run a scheduler loop for one iteration then cancel it."""
-    task = asyncio.create_task(coro_fn(pool, interval=0, **kwargs))
+    task = asyncio.create_task(coro_fn(lambda: pool, interval=0, **kwargs))
     # Give the loop one iteration
     await asyncio.sleep(0.05)
     task.cancel()
@@ -273,7 +273,7 @@ class TestOutboundEventDispatch:
         ):
             with pytest.raises(asyncio.CancelledError):
                 await daily_brief_loop(
-                    AsyncMock(),
+                    lambda: AsyncMock(),
                     brief_time="08:00",
                     brief_tz="UTC",
                     brief_channel="#test",

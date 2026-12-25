@@ -22,6 +22,7 @@ from typing import Awaitable, Callable
 import asyncpg
 
 from weft.alerts import is_daily_brief_due, mark_alert_fired, poll_due_alerts, release_alert
+from weft.db.connection import PoolGetter
 from weft.models import Alert
 from weft.worker_lease import LeaseLostError, WorkerLease
 
@@ -202,7 +203,7 @@ async def dispatch_alert(alert: Alert) -> None:
 
 
 async def scheduler_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     interval: int = DEFAULT_POLL_INTERVAL,
     batch_size: int = DEFAULT_BATCH_SIZE,
@@ -223,6 +224,7 @@ async def scheduler_loop(
         while True:
             try:
                 await (lease.assert_owner() if lease is not None else _noop())
+                pool = pool_getter()
                 alerts = await poll_due_alerts(pool, batch_size=batch_size)
             except LeaseLostError:
                 logger.warning("scheduler.lease_lost")
@@ -283,7 +285,7 @@ _MIN_SYNC_INTERVAL = 60  # floor to prevent API hammering
 
 
 async def slack_sync_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     embedding_provider=None,
     *,
     interval: int = 1800,
@@ -330,7 +332,7 @@ async def slack_sync_loop(
             t0 = time.monotonic()
             try:
                 result = await sync_slack_sdk(
-                    pool,
+                    pool_getter(),
                     bot_token,
                     embedding_provider,
                     smart_ingest=smart_ingest,
@@ -481,7 +483,7 @@ _BRIEF_POLL_INTERVAL = 60  # check every minute whether brief is due
 
 
 async def daily_brief_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     brief_time: str = "08:00",
     brief_tz: str = "America/New_York",
@@ -524,7 +526,9 @@ async def daily_brief_loop(
                         brief_config = DailyBriefConfig(
                             time=brief_time, timezone=brief_tz, channel=brief_channel
                         )
-                        result = await assemble_daily_brief(pool, brief_config, target_date=now)
+                        result = await assemble_daily_brief(
+                            pool_getter(), brief_config, target_date=now
+                        )
 
                         # Emit outbound event — routed by WEFT_OUTBOUND_CONNECTOR
                         await emit_outbound_event(
@@ -547,7 +551,7 @@ _LOOM_CHECK_INTERVAL = 3600  # check every hour
 
 
 async def loom_awareness_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     interval: int = _LOOM_CHECK_INTERVAL,
 ) -> None:
@@ -563,7 +567,7 @@ async def loom_awareness_loop(
     try:
         while True:
             try:
-                created = await evaluate_loom_alerts(pool)
+                created = await evaluate_loom_alerts(pool_getter())
                 if created:
                     logger.info(
                         "loom_awareness.alerts_created",
@@ -584,7 +588,7 @@ _HYGIENE_CHECK_INTERVAL = 3600  # check every hour
 
 
 async def memory_hygiene_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     interval: int = _HYGIENE_CHECK_INTERVAL,
 ) -> None:
@@ -599,7 +603,7 @@ async def memory_hygiene_loop(
     try:
         while True:
             try:
-                created = await evaluate_memory_hygiene_alerts(pool)
+                created = await evaluate_memory_hygiene_alerts(pool_getter())
                 if created:
                     logger.info(
                         "memory_hygiene.alerts_created",
@@ -620,7 +624,7 @@ _TRIGGER_EVAL_INTERVAL = 300  # check every 5 minutes
 
 
 async def trigger_evaluation_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     interval: int = _TRIGGER_EVAL_INTERVAL,
 ) -> None:
@@ -636,6 +640,7 @@ async def trigger_evaluation_loop(
     try:
         while True:
             try:
+                pool = pool_getter()
                 due = await get_triggers_due(pool)
                 if due:
                     logger.info(
@@ -662,7 +667,7 @@ _MIN_QUARANTINE_REVIEW_INTERVAL = 60
 
 
 async def quarantine_review_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     interval: int = 21600,  # 6h default — agent writes don't accumulate fast
     limit: int = 100,
@@ -727,7 +732,7 @@ async def quarantine_review_loop(
                 t0 = time.monotonic()
                 try:
                     report = await llm_review_pending(
-                        pool, provider,
+                        pool_getter(), provider,
                         limit=limit,
                         concurrency=concurrency,
                         model=resolved_model,
@@ -907,7 +912,7 @@ async def _run_reask_feedback_pass_for_user(
 
 
 async def reask_feedback_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     interval: int = _REASK_FEEDBACK_INTERVAL,
 ) -> None:
@@ -928,7 +933,7 @@ async def reask_feedback_loop(
     try:
         while True:
             try:
-                processed = await _run_reask_feedback_pass(pool)
+                processed = await _run_reask_feedback_pass(pool_getter())
                 if processed:
                     logger.info(
                         "reask_feedback.cycle_complete",
@@ -1027,7 +1032,7 @@ async def _canary_audit_due(
 
 
 async def canary_audit_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     embedder,
     *,
     interval: int = _CANARY_AUDIT_POLL_INTERVAL,
@@ -1060,7 +1065,7 @@ async def canary_audit_loop(
             state.last_attempt_at = datetime.now(timezone.utc)
             try:
                 summary = await _run_canary_audit_pass(
-                    pool, embedder, min_age_hours=min_age_hours
+                    pool_getter(), embedder, min_age_hours=min_age_hours
                 )
                 state.last_success_at = datetime.now(timezone.utc)
                 state.consecutive_failures = 0

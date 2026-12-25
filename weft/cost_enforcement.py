@@ -69,7 +69,7 @@ from weft.autonomy import (
 )
 from weft.config import CostEnforcementConfig, CostThreshold
 from weft.cost_tracking import check_budget
-from weft.db.connection import acquire, get_db
+from weft.db.connection import PoolGetter, acquire, get_db
 from weft.degradation import update_degradation_state
 from weft.models import _now, _weft_id
 from weft.schema import SYSTEM_GLOBAL_USER_ID
@@ -625,7 +625,7 @@ async def _run_enforcement_cycle(
 
 
 async def cost_enforcement_loop(
-    pool: asyncpg.Pool,
+    pool_getter: PoolGetter,
     *,
     config: CostEnforcementConfig,
 ) -> None:
@@ -670,7 +670,7 @@ async def cost_enforcement_loop(
     try:
         while True:
             try:
-                reports = await _run_enforcement_cycle(pool, config=config)
+                reports = await _run_enforcement_cycle(pool_getter(), config=config)
                 for report in reports:
                     if report.actions:
                         logger.info(

@@ -5122,6 +5122,14 @@ async def weft_check_health(
                 "recent pass failed."
             )
         payload["recall_canary"] = canary_status
+        created_at = getattr(app, "created_at", None)
+        last_recreate_at = getattr(app, "last_recreate_at", None)
+        payload["pool"] = {
+            "created_at": created_at.isoformat() if created_at else None,
+            "recreate_count": getattr(app, "recreate_count", 0),
+            "last_recreate_at": last_recreate_at.isoformat() if last_recreate_at else None,
+            "recovering": getattr(app, "recovering", False),
+        }
         return payload
     except _DB_ERRORS as e:
         return _db_error_response("weft_check_health", e)
