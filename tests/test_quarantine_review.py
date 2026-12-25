@@ -336,7 +336,7 @@ class TestSchedulerLoop:
         import weft.config as config_mod
         monkeypatch.setattr(config_mod, "load_config", _unknown_provider_config)
 
-        await quarantine_review_loop(pool, interval=60)
+        await quarantine_review_loop(lambda: pool, interval=60)
 
     async def test_loop_skips_without_model_config(self, pool, monkeypatch):
         """Provider ready but no model configured → skip, no exception."""
@@ -353,7 +353,7 @@ class TestSchedulerLoop:
         import weft.config as config_mod
         monkeypatch.setattr(config_mod, "load_config", _no_model_config)
 
-        await quarantine_review_loop(pool, interval=60)
+        await quarantine_review_loop(lambda: pool, interval=60)
 
     async def test_loop_skips_when_provider_not_ready(self, pool, monkeypatch):
         """Preflight not ready (missing package/credential) → skip cleanly."""
@@ -368,7 +368,7 @@ class TestSchedulerLoop:
                 "reason": "unavailable: missing the 'openai' package",
             },
         )
-        await quarantine_review_loop(pool, interval=60)
+        await quarantine_review_loop(lambda: pool, interval=60)
 
     async def test_loop_runs_on_pipeline_provider(self, pool, monkeypatch):
         """Provider ready + model configured → loop starts via the pipeline."""
@@ -420,7 +420,7 @@ class TestSchedulerLoop:
 
         monkeypatch.setattr(qr_mod, "llm_review_pending", fake_review)
 
-        task = asyncio.create_task(quarantine_review_loop(pool, interval=60))
+        task = asyncio.create_task(quarantine_review_loop(lambda: pool, interval=60))
         with pytest.raises(asyncio.CancelledError):
             await task
 

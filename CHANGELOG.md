@@ -13,6 +13,8 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Database pool recovery:** The MCP server automatically replaces closed or failed database pools. Periodic workers pick up the replacement, and supervised workers restart after unexpected failures. `/healthz` reports when a replacement is in progress. Weft retries indefinitely by default; supervised deployments can opt into process exit with `WEFT_POOL_RECOVERY_EXIT_ATTEMPTS`.
+
 - **MCP session eviction:** Stateful streamable-HTTP sessions now expire after 30 minutes of inactivity by default, instead of living until the client sends DELETE. Configure the timeout in seconds with `WEFT_SESSION_IDLE_TIMEOUT`; set it to `0` to disable idle eviction.
 
 ## [1.0.0]

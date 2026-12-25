@@ -293,7 +293,7 @@ class TestSchedulerLoop:
             patch("asyncio.sleep", side_effect=mock_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await scheduler_loop(AsyncMock(), interval=1)
+                await scheduler_loop(lambda: AsyncMock(), interval=1)
 
             mock_poll.assert_called_once()
             mock_dispatch.assert_called_once_with(alert)
@@ -325,7 +325,7 @@ class TestSchedulerLoop:
             patch("asyncio.sleep", side_effect=mock_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await scheduler_loop(AsyncMock(), interval=1)
+                await scheduler_loop(lambda: AsyncMock(), interval=1)
 
             # Failed dispatch must release the durable reservation for retry.
             mock_mark.assert_not_called()
@@ -346,5 +346,5 @@ class TestSchedulerLoop:
             patch("asyncio.sleep", side_effect=mock_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await scheduler_loop(AsyncMock(), interval=1)
+                await scheduler_loop(lambda: AsyncMock(), interval=1)
             # Loop survived the poll error and reached sleep

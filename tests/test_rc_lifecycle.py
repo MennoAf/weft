@@ -204,7 +204,7 @@ async def test_lease_loss_prevents_scheduler_side_effects(monkeypatch) -> None:
     monkeypatch.setattr("weft.scheduler.poll_due_alerts", poll)
     monkeypatch.setattr("weft.scheduler.dispatch_alert", dispatch)
 
-    await scheduler_loop(AsyncMock(), lease=LostLease(), interval=0)
+    await scheduler_loop(lambda: AsyncMock(), lease=LostLease(), interval=0)
 
     poll.assert_not_awaited()
     dispatch.assert_not_awaited()
@@ -223,7 +223,7 @@ async def test_scheduler_lease_release_error_is_visible_without_masking_cancel(c
             raise RuntimeError("release failed")
 
     with pytest.raises(asyncio.CancelledError):
-        await scheduler_loop(AsyncMock(), lease=BrokenReleaseLease(), interval=0)
+        await scheduler_loop(lambda: AsyncMock(), lease=BrokenReleaseLease(), interval=0)
     assert any("release failed" in record.message for record in caplog.records)
 
 
@@ -238,5 +238,5 @@ async def test_scheduler_default_has_no_lease_behavior(monkeypatch) -> None:
 
     monkeypatch.setattr("weft.scheduler.poll_due_alerts", poll)
     with pytest.raises(asyncio.CancelledError):
-        await scheduler_loop(AsyncMock(), interval=0)
+        await scheduler_loop(lambda: AsyncMock(), interval=0)
     assert calls == 1

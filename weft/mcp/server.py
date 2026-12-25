@@ -12,7 +12,8 @@ import sys
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Callable
+from datetime import datetime, timezone
+from typing import Awaitable, Callable
 
 import asyncpg
 import redis.asyncio as aioredis
@@ -30,7 +31,7 @@ from weft.auth import (
 )
 from weft.cache import Cache, NullCache
 from weft.config import MigrationMode, WeftConfig, load_config
-from weft.db.connection import create_pool
+from weft.db.connection import PoolGetter, create_pool
 from weft.db.migrations import run_migrations, verify_migrations
 from weft.db.schema import ensure_vector_dimensions, verify_vector_dimensions
 from weft.embeddings import get_provider
@@ -267,9 +268,14 @@ class AppContext:
         default_factory=CanaryAuditRuntimeState, repr=False
     )
     _background_tasks: set[asyncio.Task] = field(default_factory=set, repr=False)
+    created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    recreate_count: int = 0
+    last_recreate_at: datetime | None = None
+    recovering: bool = False
+    shutting_down: bool = False
 
     def spawn_background_task(self, awaitable, *, name: str) -> asyncio.Task:
-        """Create a request-triggered task owned by this application context.
+        """Create a background task owned by this application context.
 
         Fire-and-forget work must not outlive the pool that created it. The
         lifespan cancels and observes this registry before closing resources.
@@ -355,28 +361,96 @@ async def _validate_embedding_provider(
         ) from exc
 
 
-async def _pool_keepalive(ctx: AppContext) -> None:
-    """Periodically ping the pool; recreate it if connections are stale."""
-    while True:
-        await asyncio.sleep(_KEEPALIVE_INTERVAL)
-        try:
-            async with ctx.pool.acquire() as conn:
-                await conn.fetchval("SELECT 1")
-        except Exception as exc:
-            logger.warning("Pool health check failed: %s — recreating pool", exc)
-            old_pool = ctx.pool
+def _spawn_supervised(
+    ctx: AppContext,
+    name: str,
+    factory: Callable[[], Awaitable[None]],
+    *,
+    restart_delay: float = 5,
+) -> asyncio.Task:
+    """Restart a failed worker, but leave a normally finished worker stopped."""
+    async def run() -> None:
+        delay = restart_delay
+        while not ctx.shutting_down:
             try:
-                new_pool = await create_pool(ctx.config)
-                ctx.pool = new_pool
-                logger.info("Pool recreated successfully")
-            except Exception as create_exc:
-                logger.error("Failed to recreate pool: %s", create_exc)
+                await factory()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                if ctx.shutting_down:
+                    return
+                logger.exception("Background task %s failed; restarting in %.1fs", name, delay)
+            else:
+                return
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 300)
+
+    return ctx.spawn_background_task(run(), name=f"supervised:{name}")
+
+
+def _pool_recovery_exit_attempts() -> int | None:
+    raw = os.environ.get("WEFT_POOL_RECOVERY_EXIT_ATTEMPTS")
+    if raw is None:
+        return None
+    try:
+        attempts = int(raw)
+        if attempts > 0:
+            return attempts
+    except ValueError:
+        pass
+    logger.warning("WEFT_POOL_RECOVERY_EXIT_ATTEMPTS must be a positive integer; retrying indefinitely")
+    return None
+
+
+async def _pool_keepalive(ctx: AppContext, *, interval: float = _KEEPALIVE_INTERVAL) -> None:
+    """Probe the current pool and retry failed replacements on each tick."""
+    exit_attempts = _pool_recovery_exit_attempts()
+    failures = 0
+    while not ctx.shutting_down:
+        await asyncio.sleep(interval)
+        if ctx.shutting_down:
+            return
+        pool = ctx.pool
+        # asyncpg 0.31 has no public Pool.is_closed() method.
+        is_closed = getattr(pool, "is_closed", None)
+        closed = is_closed() if callable(is_closed) else getattr(pool, "_closed", False)
+        if closed:
+            logger.warning("Pool is closed; recreating pool")
+        else:
+            try:
+                async with pool.acquire(timeout=3.0) as conn:
+                    await asyncio.wait_for(conn.fetchval("SELECT 1"), timeout=3.0)
+            except Exception as exc:
+                logger.warning("Pool health check failed (%s); recreating pool", type(exc).__name__)
+            else:
+                failures = 0
                 continue
-            # Best-effort close of the old pool
-            try:
-                await old_pool.close()
-            except Exception as e:
-                logger.debug("Old pool close failed: %s", e, exc_info=True)
+
+        if ctx.shutting_down:
+            return
+        ctx.recovering = True
+        try:
+            replacement = await create_pool(ctx.config)
+        except Exception as exc:
+            failures += 1
+            logger.error("Pool recreation attempt %d failed (%s)", failures, type(exc).__name__)
+            if not ctx.shutting_down and exit_attempts is not None and failures >= exit_attempts:
+                logger.critical("Pool recovery exit threshold reached; exiting")
+                os._exit(1)
+            continue
+        finally:
+            ctx.recovering = False
+
+        ctx.pool = replacement
+        ctx.recreate_count += 1
+        ctx.last_recreate_at = datetime.now(timezone.utc)
+        failures = 0
+        logger.info("Pool recreated successfully")
+        try:
+            # A checked-out connection must not hold up future recovery ticks.
+            await asyncio.wait_for(pool.close(), timeout=10.0)
+        except Exception as exc:
+            logger.debug("Old pool close failed (%s)", type(exc).__name__)
 
 
 async def _tool_usage_heartbeat_loop(ctx: AppContext) -> None:
@@ -640,6 +714,7 @@ async def _shutdown_app(
     primary_error: BaseException | None = None,
 ) -> list[BaseException]:
     """Bounded, best-effort shutdown that never masks a primary exception."""
+    ctx.shutting_down = True
     deadline = asyncio.get_running_loop().time() + SHUTDOWN_TIMEOUT_SECONDS
     remaining = lambda: max(0.0, deadline - asyncio.get_running_loop().time())
     errors = await _cancel_background_tasks(
@@ -967,69 +1042,81 @@ async def _lifespan_impl(server: FastMCP):
         logger.warning("tool usage recorder heartbeat failed: %s", exc)
 
     # Start background tasks
-    ctx._keepalive_task = asyncio.create_task(_pool_keepalive(ctx))
-    ctx._tool_usage_heartbeat_task = asyncio.create_task(
-        _tool_usage_heartbeat_loop(ctx)
+    def current_pool() -> asyncpg.Pool:
+        return ctx.pool
+
+    pool_getter: PoolGetter = current_pool
+    ctx._keepalive_task = _spawn_supervised(ctx, "pool_keepalive", lambda: _pool_keepalive(ctx))
+    ctx._tool_usage_heartbeat_task = _spawn_supervised(
+        ctx, "tool_usage_heartbeat", lambda: _tool_usage_heartbeat_loop(ctx)
     )
-    _redis_task = asyncio.create_task(_redis_keepalive(ctx)) if r else None
-    ctx._scheduler_task = asyncio.create_task(
-        scheduler_loop(
-            pool,
+    _redis_task = (
+        _spawn_supervised(ctx, "redis_keepalive", lambda: _redis_keepalive(ctx)) if r else None
+    )
+    ctx._scheduler_task = _spawn_supervised(
+        ctx, "scheduler",
+        lambda: scheduler_loop(
+            pool_getter,
             interval=config.alert.poll_interval,
             batch_size=config.alert.batch_size,
-        )
+        ),
     )
-    ctx._slack_sync_task = asyncio.create_task(
-        slack_sync_loop(
-            pool,
+    ctx._slack_sync_task = _spawn_supervised(
+        ctx, "slack_sync",
+        lambda: slack_sync_loop(
+            pool_getter,
             embedding,
             interval=config.slack_sync.interval,
             smart_ingest=config.slack_sync.smart_ingest,
-        )
+        ),
     )
-    ctx._daily_brief_task = asyncio.create_task(
-        daily_brief_loop(
-            pool,
+    ctx._daily_brief_task = _spawn_supervised(
+        ctx, "daily_brief",
+        lambda: daily_brief_loop(
+            pool_getter,
             brief_time=config.daily_brief.time,
             brief_tz=config.daily_brief.timezone,
             brief_channel=config.daily_brief.channel,
-        )
+        ),
     )
     ctx._discord_bot_task = asyncio.create_task(discord_bot_loop(pool))
-    ctx._loom_awareness_task = asyncio.create_task(
-        loom_awareness_loop(pool)
+    ctx._loom_awareness_task = _spawn_supervised(
+        ctx, "loom_awareness", lambda: loom_awareness_loop(pool_getter)
     )
-    ctx._memory_hygiene_task = asyncio.create_task(
-        memory_hygiene_loop(pool)
+    ctx._memory_hygiene_task = _spawn_supervised(
+        ctx, "memory_hygiene", lambda: memory_hygiene_loop(pool_getter)
     )
-    ctx._trigger_eval_task = asyncio.create_task(
-        trigger_evaluation_loop(pool)
+    ctx._trigger_eval_task = _spawn_supervised(
+        ctx, "trigger_evaluation", lambda: trigger_evaluation_loop(pool_getter)
     )
-    ctx._reask_feedback_task = asyncio.create_task(
-        reask_feedback_loop(pool)
+    ctx._reask_feedback_task = _spawn_supervised(
+        ctx, "reask_feedback", lambda: reask_feedback_loop(pool_getter)
     )
-    ctx._canary_audit_task = asyncio.create_task(
-        canary_audit_loop(
-            pool,
+    ctx._canary_audit_task = _spawn_supervised(
+        ctx, "canary_audit",
+        lambda: canary_audit_loop(
+            pool_getter,
             embedding,
             runtime_state=ctx._canary_audit_state,
-        )
+        ),
     )
     ctx._quarantine_review_task = None
     if config.quarantine_review.enabled:
-        ctx._quarantine_review_task = asyncio.create_task(
-            quarantine_review_loop(
-                pool,
+        ctx._quarantine_review_task = _spawn_supervised(
+            ctx, "quarantine_review",
+            lambda: quarantine_review_loop(
+                pool_getter,
                 interval=config.quarantine_review.interval,
                 limit=config.quarantine_review.limit,
                 concurrency=config.quarantine_review.concurrency,
                 model=config.quarantine_review.model,
-            )
+            ),
         )
     ctx._cost_enforcement_task = None
     if config.cost_enforcement.enabled and config.cost_enforcement.daily_limit_usd > 0:
-        ctx._cost_enforcement_task = asyncio.create_task(
-            cost_enforcement_loop(pool, config=config.cost_enforcement)
+        ctx._cost_enforcement_task = _spawn_supervised(
+            ctx, "cost_enforcement",
+            lambda: cost_enforcement_loop(pool_getter, config=config.cost_enforcement),
         )
 
     # OAuth in the new architecture is delegated to Supabase's OAuth 2.1
@@ -1188,6 +1275,8 @@ async def healthz(request: Request) -> JSONResponse:
             {"status": "unhealthy", "error": "server starting up"},
             status_code=503,
         )
+    if ctx.recovering:
+        return JSONResponse({"status": "recovering"}, status_code=503)
     try:
         async with ctx.pool.acquire(timeout=3.0) as conn:
             await conn.fetchval("SELECT 1")

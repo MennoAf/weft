@@ -93,7 +93,7 @@ async def test_due_again_after_min_age(pool):
 async def test_loop_runs_without_default_user(pool, embedder, monkeypatch):
     """Per-user fan-out no longer depends on WEFT_DEFAULT_USER_ID."""
     monkeypatch.delenv("WEFT_DEFAULT_USER_ID", raising=False)
-    task = asyncio.create_task(canary_audit_loop(pool, embedder, interval=3600))
+    task = asyncio.create_task(canary_audit_loop(lambda: pool, embedder, interval=3600))
     try:
         await asyncio.sleep(0.1)
         assert not task.done(), "scheduler unexpectedly stopped without owner env"
@@ -126,7 +126,7 @@ async def test_loop_records_failure_and_clears_it_after_recovery(
     )
     state = CanaryAuditRuntimeState()
     task = asyncio.create_task(
-        canary_audit_loop(pool, embedder, interval=0.05, runtime_state=state)
+        canary_audit_loop(lambda: pool, embedder, interval=0.05, runtime_state=state)
     )
     try:
         for _ in range(20):
@@ -247,7 +247,7 @@ async def test_loop_runs_audit_when_due(pool, embedder, monkeypatch):
     )
 
     # Short poll interval so the post-audit sleep doesn't stall teardown.
-    task = asyncio.create_task(canary_audit_loop(pool, embedder, interval=3600))
+    task = asyncio.create_task(canary_audit_loop(lambda: pool, embedder, interval=3600))
     try:
         # First iteration runs immediately (probe never audited → due).
         for _ in range(50):
@@ -291,7 +291,7 @@ async def test_loop_skips_when_not_due(pool, embedder, monkeypatch):
         probe_id,
     )
 
-    task = asyncio.create_task(canary_audit_loop(pool, embedder, interval=3600))
+    task = asyncio.create_task(canary_audit_loop(lambda: pool, embedder, interval=3600))
     try:
         # Give the loop a few ticks; audit_count must stay at 1 (no re-run).
         for _ in range(10):

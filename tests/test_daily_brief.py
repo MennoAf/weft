@@ -330,7 +330,7 @@ class TestDailyBriefLoop:
 
         import logging
         with caplog.at_level(logging.INFO):
-            await daily_brief_loop(MagicMock(), brief_channel="")
+            await daily_brief_loop(lambda: MagicMock(), brief_channel="")
 
         assert any("no_channel" in r.message for r in caplog.records)
 
@@ -363,7 +363,7 @@ class TestDailyBriefLoop:
             patch("asyncio.sleep", side_effect=mock_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await daily_brief_loop(mock_pool, brief_channel="C12345")
+                await daily_brief_loop(lambda: mock_pool, brief_channel="C12345")
 
         mock_post.assert_called_once()
         mock_set.assert_called_once()
@@ -406,7 +406,7 @@ class TestDailyBriefLoop:
             patch("asyncio.sleep", side_effect=mock_sleep),
         ):
             with pytest.raises(asyncio.CancelledError):
-                await daily_brief_loop(mock_pool, brief_channel="C12345")
+                await daily_brief_loop(lambda: mock_pool, brief_channel="C12345")
 
         mock_assemble.assert_not_called()
         mock_post.assert_not_called()
