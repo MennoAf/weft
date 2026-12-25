@@ -391,6 +391,11 @@
       "module": "v76_worker_lease"
     },
     {
+      "version": 79,
+      "description": "turn event_id + episode source_session_id identity",
+      "module": "v79_turn_event_identity"
+    },
+    {
       "version": 89,
       "description": "workspace owner and member row policies",
       "module": "v89_workspace_row_policies"

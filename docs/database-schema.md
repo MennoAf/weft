@@ -106,6 +106,8 @@ Migrations are **append-only** Python modules under `weft/db/migrations/`. Disco
 
 The current manifest head is **v89** at execution time. It records the discovered migration descriptions, but it is not a substitute for running the refresh/check workflow against a new checkout. The owner-managed process applies pending DDL under the migration runner's advisory lock and records it in `public.schema_migrations`. The restricted runtime instead verifies that the ledger exactly matches the discovered code set and fails closed when versions are missing or unknown. No production database is changed by this documentation.
 
+Public Weft 1.0.0 shipped v89 without v77–v88. The turn connector fills the v79 gap without changing the head: apply mode checks individual ledger versions, so it applies v79 even if v89 is already recorded. The other skipped versions remain absent. Verify mode requires v79 after upgrading.
+
 A normal startup in a local owner-managed installation may use apply mode. A restricted hosted runtime should use verify mode after the owner has migrated the database. This separation prevents startup code from silently becoming a schema administrator and makes migration ownership auditable.
 
 ## pgvector width and codec ordering
