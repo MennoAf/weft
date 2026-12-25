@@ -20,7 +20,7 @@ from capability_registry.lookup import format_lookup_results, lookup_capabilitie
 from weft.auth import current_user_id, resolve_canary_user_id, resolve_caller_user_id
 from weft.config import configured_project_name, load_config
 from weft.correlation import set_correlation_id
-from weft.db.connection import acquire
+from weft.db.connection import acquire, get_db
 from weft.fsck import list_orphan_memories
 from weft.mcp.server import AppContext, mcp
 from weft.tool_usage import get_tool_usage_summary
@@ -7025,7 +7025,7 @@ async def weft_turn_append(
         # adapter a clean "episode not found" instead of a foreign-key violation
         # surfaced as a generic DB error.
         async with acquire(app.pool):
-            episode_row = await app.pool.fetchrow(
+            episode_row = await get_db(app.pool).fetchrow(
                 "SELECT id FROM episodes WHERE id = $1", episode_id,
             )
             if episode_row is None:

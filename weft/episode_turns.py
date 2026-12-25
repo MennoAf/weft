@@ -33,7 +33,7 @@ from typing import Any, TYPE_CHECKING, Callable, Iterable, Literal, Mapping, Seq
 
 import asyncpg
 
-from weft.db.connection import get_db
+from weft.db.connection import acquire, get_db
 from weft.models import EpisodeTurn, EpisodeTurnCreate, TurnRole
 from weft.replay import REPLAY_QUEUE_STALENESS_DAYS, REPLAY_QUEUE_STATUS_PENDING
 from weft.tokens import estimate_tokens
@@ -101,7 +101,8 @@ async def append_turn(
     occurred_at = create.occurred_at or datetime.now(timezone.utc)
     token_count = estimate_tokens(create.content)
 
-    async with pool.acquire() as conn:
+    # Reuse the request connection carrying SET LOCAL app.user_id under RLS.
+    async with acquire(pool) as conn:
         async with conn.transaction():
             # Scope the advisory lock by hashing episode_id into a 32-bit int.
             # Collisions across episodes are harmless (just rare extra serialization);
