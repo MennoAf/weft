@@ -115,6 +115,40 @@ async def create_episode(
     )
 
 
+async def reconcile_episode(
+    pool: asyncpg.Pool, *, user_id: str, project_id: str, source_session_id: str,
+) -> tuple[Episode, bool]:
+    """Create or get the caller's open source-session identity."""
+    if project_id == "unscoped":
+        raise ValueError("project_id 'unscoped' is reserved for reads")
+    if not source_session_id.strip() or len(source_session_id) > 500:
+        raise ValueError("source_session_id must be nonblank and at most 500 characters")
+    db = get_db(pool)
+    lookup = (
+        "SELECT * FROM episodes WHERE user_id = $1 AND project_id = $2 "
+        "AND source_session_id = $3"
+    )
+    key = (user_id, project_id, source_session_id)
+    row = await db.fetchrow(lookup, *key)
+    if row is not None:
+        return _row_to_episode(row), False
+    try:
+        async with db.transaction():
+            row = await db.fetchrow(
+                """
+                INSERT INTO episodes (id, title, user_id, project_id, source_session_id)
+                VALUES ($1, $2, $3, $4, $5) RETURNING *
+                """,
+                _weft_id(), f"session {source_session_id[:80]}", *key,
+            )
+    except asyncpg.UniqueViolationError:
+        row = await db.fetchrow(lookup, *key)
+        if row is None:
+            raise
+        return _row_to_episode(row), False
+    return _row_to_episode(row), True
+
+
 async def get_episode(pool: asyncpg.Pool, episode_id: str) -> Episode | None:
     """Fetch a single episode by ID."""
     row = await get_db(pool).fetchrow("SELECT * FROM episodes WHERE id = $1", episode_id)

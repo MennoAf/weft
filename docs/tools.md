@@ -261,6 +261,38 @@ Store a persistent behavioral rule that the agent applies whenever the trigger p
 
 List, semantically match, and archive behavioral rules. See the tool docstrings for parameter details.
 
+## Wick turn connector
+
+### `weft_turn_capability`
+
+Call this before streaming turns. Pass `contract_version="wick.weft.turn.contract.v1"` to verify compatibility. An unsupported version returns `error.code="unknown_contract_version"`. The receipt includes `contract_version`, `server_revision` (the Weft version plus `+migr79`), `operations`, and `cap_units`. `max_content_bytes` defaults to 65,536 UTF-8 bytes and `max_page_limit` to 200 rows; `WEFT_TURN_MAX_CONTENT_BYTES` and `WEFT_TURN_MAX_PAGE_LIMIT` override them live (invalid or nonpositive settings fall back to the defaults). `max_content_characters` and `max_request_body_bytes` are `null`: the connector imposes no separate limits in these dimensions.
+
+### `weft_episode_reconcile`
+
+Provide `project_id` and a nonblank, provider-namespaced `source_session_id` of at most 500 characters (for example, `discord:channel-123:thread-456`). The response contains `episode_id`, `created`, and both supplied identifiers. Repeating the same caller/project/source combination returns the same `episode_id` with `created=false`. The literal project ID `unscoped` is reserved for reads and is rejected here.
+
+### `weft_turn_append`
+
+Provide `episode_id`, `role` (`user`, `assistant`, `tool`, or `system`), and `content`. Optionally pass `occurred_at` (ISO 8601), `trace_id`, `source_session_id`, `event_id`, and `project_id`. If supplied, the project must match the episode exactly (`scope_mismatch` otherwise); `unscoped` is not special on append. A missing or invisible episode returns the normal input error.
+
+An `event_id` is a nonblank caller-generated key of at most 512 characters, unique per episode. Reusing it with identical content, role, and source session returns the original `turn_id` and `turn_index` with `deduplicated=true`. Changing any of those fields returns `payload_conflict`. Without `event_id`, each successful append creates a new turn. The response adds `event_id`, `deduplicated`, `byte_length`, and `digest` (SHA-256 of the original UTF-8 content). Oversize content returns `content_too_large` with `limit_bytes` and `actual_bytes` before embedding or writing.
+
+### `weft_turn_list`
+
+Provide `project_id` and `episode_id`. Pages are ordered by ascending `turn_index`. Omit both cursors on the first page; the result includes the current `snapshot_max_turn_index` (zero for an empty episode). For example, if the first page returns a snapshot bound of `42` and a next cursor of `9`, continue as follows:
+
+```text
+weft_turn_list(project_id="support", episode_id="weft-example", limit=10)
+weft_turn_list(project_id="support", episode_id="weft-example", limit=10,
+               after_turn_index=9, snapshot_max_turn_index=42)
+```
+
+Keep the same snapshot bound to exclude later appends. The lower cursor is exclusive and the snapshot bound is inclusive. Stop when `next_after_turn_index` is `null`. Each turn contains `turn_id`, `turn_index`, `event_id`, `role`, `content`, `occurred_at`, `trace_id`, and `source_session_id`.
+
+Use `project_id="unscoped"` for legacy episodes with no project (`NULL`; legacy empty strings are also treated as absent). The sentinel does not match a scoped episode. A visible episode in a different project returns `scope_mismatch`; a missing or invisible episode returns `unknown_episode`. The `limit` defaults to 100 and must be a positive integer within the deployment's cap (`invalid_limit`). Cursors must be nonnegative integers; booleans are not valid (`invalid_cursor`).
+
+Read masking defaults on. Set `WEFT_TURN_LIST_REDACT=false` to change the deployment default; an explicit `redact=true` or `redact=false` overrides it per call. The response reports `redaction_enabled` and `redacted_turn_count` (affected turns, not individual matches). Masking is best-effort and only changes returned `content`: it can miss credentials and does not modify stored turns, filter metadata, or protect other read paths.
+
 ## Beyond the core
 
 Other tools cover entities, episodes, trackers, triggers, alerts, costs, calibration, autonomy, workspaces, and tokens. They follow the same shape as the primitives above and are documented in the MCP server's introspected tool descriptions. Run `weft.mcp.tools` introspection or check the source for the full catalog.

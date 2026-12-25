@@ -11,7 +11,9 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
+
+from pydantic import WrapValidator
 
 import asyncpg
 from fastmcp import Context
@@ -20,7 +22,7 @@ from capability_registry.lookup import format_lookup_results, lookup_capabilitie
 from weft.auth import current_user_id, resolve_canary_user_id, resolve_caller_user_id
 from weft.config import configured_project_name, load_config
 from weft.correlation import set_correlation_id
-from weft.db.connection import acquire
+from weft.db.connection import acquire, get_db
 from weft.fsck import list_orphan_memories
 from weft.mcp.server import AppContext, mcp
 from weft.tool_usage import get_tool_usage_summary
@@ -6973,6 +6975,8 @@ async def weft_turn_append(
     occurred_at: str | None = None,
     trace_id: str | None = None,
     source_session_id: str | None = None,
+    event_id: str | None = None,
+    project_id: str | None = None,
 ) -> dict:
     """Append one dialogue turn to an existing episode (turn-tier write).
 
@@ -6995,7 +6999,14 @@ async def weft_turn_append(
     written (searchable by turn_index/timestamp, not vector) and the
     response carries a ``warning`` field.
     """
+    from hashlib import sha256
+
+    from weft.episode_turns import (
+        TurnContentTooLarge, TurnEventConflict, append_turn_ex, checked_turn_content,
+    )
+
     try:
+        content_bytes = checked_turn_content(content)
         cid = set_correlation_id()
         logger.debug("weft_turn_append start [%s]", cid)
         app: AppContext = ctx.request_context.lifespan_context
@@ -7031,17 +7042,21 @@ async def weft_turn_append(
             occurred_at=parsed_at,
             trace_id=trace_id,
             source_session_id=source_session_id,
+            event_id=event_id,
         )
 
         # Verify the episode exists before locking the row — gives the source
         # adapter a clean "episode not found" instead of a foreign-key violation
         # surfaced as a generic DB error.
         async with acquire(app.pool):
-            episode_row = await app.pool.fetchrow(
-                "SELECT id FROM episodes WHERE id = $1", episode_id,
+            episode_row = await get_db(app.pool).fetchrow(
+                "SELECT project_id FROM episodes WHERE id = $1 AND user_id = $2",
+                episode_id, resolve_caller_user_id(),
             )
             if episode_row is None:
                 raise ValueError(f"episode not found: {episode_id!r}")
+            if project_id is not None and episode_row["project_id"] != project_id:
+                return _turn_connector_error("scope_mismatch", "episode belongs to a different project")
 
         embedding = None
         embedding_failed = False
@@ -7054,11 +7069,14 @@ async def weft_turn_append(
             )
             embedding_failed = True
 
-        from weft.episode_turns import append_turn
         async with acquire(app.pool):
-            turn = await append_turn(app.pool, create, embedding=embedding)
+            turn, deduplicated = await append_turn_ex(app.pool, create, embedding=embedding)
 
         result = {
+            "event_id": event_id,
+            "deduplicated": deduplicated,
+            "byte_length": len(content_bytes),
+            "digest": sha256(content_bytes).hexdigest(),
             "turn_id": turn.id,
             "episode_id": turn.episode_id,
             "turn_index": turn.turn_index,
@@ -7071,10 +7089,154 @@ async def weft_turn_append(
                 "semantic similarity until next re-embed cycle."
             )
         return result
+    except TurnContentTooLarge as e:
+        return _turn_connector_error(
+            "content_too_large", str(e), limit_bytes=e.limit_bytes, actual_bytes=e.actual_bytes,
+        )
+    except TurnEventConflict as e:
+        return _turn_connector_error("payload_conflict", str(e), event_id=e.event_id)
     except _INPUT_ERRORS as e:
         return _input_error_response("weft_turn_append", e)
     except _DB_ERRORS as e:
         return _db_error_response("weft_turn_append", e)
+
+
+_TURN_CONTRACT_VERSION = "wick.weft.turn.contract.v1"
+
+
+def _turn_connector_error(code: str, message: str, **details) -> dict:
+    return {"error": {"code": code, "message": message, **details}}
+
+
+@mcp.tool()
+async def weft_episode_reconcile(ctx: Context, project_id: str, source_session_id: str) -> dict:
+    """Create or get the caller's episode for a project and source session.
+
+    The nonblank source session ID is limited to 500 characters. The literal
+    project ID ``unscoped`` is reserved for listing legacy turns.
+    """
+    from weft.episodes import reconcile_episode
+
+    try:
+        if not project_id.strip():
+            raise ValueError("project_id must not be blank")
+        app: AppContext = ctx.request_context.lifespan_context
+        async with acquire(app.pool):
+            episode, created = await reconcile_episode(
+                app.pool, user_id=resolve_caller_user_id(), project_id=project_id,
+                source_session_id=source_session_id,
+            )
+        return {"project_id": project_id, "source_session_id": source_session_id,
+                "episode_id": episode.id, "created": created}
+    except _INPUT_ERRORS as e:
+        return _input_error_response("weft_episode_reconcile", e)
+    except _DB_ERRORS as e:
+        return _db_error_response("weft_episode_reconcile", e)
+
+
+def _preserve_turn_pagination_input(value, _handler):
+    # FastMCP otherwise coerces booleans and numeric strings to integers before
+    # the handler can return the contract's typed pagination errors.
+    return value
+
+
+_TurnPageSize = Annotated[int, WrapValidator(_preserve_turn_pagination_input)]
+_TurnCursor = Annotated[int | None, WrapValidator(_preserve_turn_pagination_input)]
+
+
+@mcp.tool()
+async def weft_turn_list(
+    ctx: Context,
+    project_id: str,
+    episode_id: str,
+    limit: _TurnPageSize = 100,
+    after_turn_index: _TurnCursor = None,
+    snapshot_max_turn_index: _TurnCursor = None,
+    redact: bool | None = None,
+) -> dict:
+    """List the caller's episode turns in ascending index order.
+
+    Pass the first page's snapshot_max_turn_index and the previous page's
+    next_after_turn_index on continuation. Use project_id="unscoped" for
+    legacy episodes without a project. Redaction affects returned content
+    only; an explicit redact flag overrides the deployment default.
+    """
+    from weft.credential_scan import redact_credentials, turn_list_redact_default
+    from weft.episode_turns import list_turns_page, max_turn_index, turn_max_page_limit
+
+    cap = turn_max_page_limit()
+    if type(limit) is not int or not 1 <= limit <= cap:
+        return _turn_connector_error("invalid_limit", f"limit must be an integer between 1 and {cap}")
+    for name, value in (("after_turn_index", after_turn_index),
+                        ("snapshot_max_turn_index", snapshot_max_turn_index)):
+        if value is not None and (type(value) is not int or not 0 <= value <= 2**31 - 1):
+            return _turn_connector_error("invalid_cursor", f"{name} must be a nonnegative 32-bit integer")
+
+    try:
+        app: AppContext = ctx.request_context.lifespan_context
+        user_id = resolve_caller_user_id()
+        expected_project = None if project_id == "unscoped" else project_id
+        async with acquire(app.pool):
+            episode = await get_db(app.pool).fetchrow(
+                "SELECT project_id FROM episodes WHERE id = $1 AND user_id = $2", episode_id, user_id,
+            )
+            if episode is None:
+                return _turn_connector_error("unknown_episode", f"episode not found: {episode_id!r}")
+            if (episode["project_id"] or None) != expected_project:
+                return _turn_connector_error("scope_mismatch", "episode belongs to a different project")
+            bound = snapshot_max_turn_index
+            if bound is None:
+                bound = await max_turn_index(app.pool, episode_id, user_id) or 0
+            rows, has_more = await list_turns_page(
+                app.pool, episode_id=episode_id, user_id=user_id, limit=limit,
+                after_turn_index=after_turn_index if after_turn_index is not None else -1,
+                snapshot_max_turn_index=bound,
+            )
+    except _DB_ERRORS as e:
+        return _db_error_response("weft_turn_list", e)
+
+    redaction_enabled = turn_list_redact_default() if redact is None else redact
+    turns = []
+    redacted_turn_count = 0
+    for row in rows:
+        turn = dict(row)
+        turn["occurred_at"] = row["occurred_at"].isoformat()
+        if redaction_enabled:
+            turn["content"], count = redact_credentials(row["content"])
+            redacted_turn_count += int(count > 0)
+        turns.append(turn)
+    return {
+        "project_id": project_id, "episode_id": episode_id,
+        "snapshot_max_turn_index": bound, "turns": turns,
+        "next_after_turn_index": turns[-1]["turn_index"] if has_more else None,
+        "redaction_enabled": redaction_enabled, "redacted_turn_count": redacted_turn_count,
+    }
+
+
+@mcp.tool()
+async def weft_turn_capability(ctx: Context, contract_version: str | None = None) -> dict:
+    """Report the Wick contract version and current deployment limits."""
+    from weft import __version__
+    from weft.episode_turns import turn_max_content_bytes, turn_max_page_limit
+
+    if contract_version is not None and contract_version != _TURN_CONTRACT_VERSION:
+        return _turn_connector_error(
+            "unknown_contract_version", f"this server speaks {_TURN_CONTRACT_VERSION!r}",
+        )
+    return {
+        "contract_version": _TURN_CONTRACT_VERSION,
+        "server_revision": f"{__version__}+migr79",
+        "max_content_bytes": turn_max_content_bytes(),
+        "max_page_limit": turn_max_page_limit(),
+        "max_content_characters": None,
+        "max_request_body_bytes": None,
+        "operations": ["episode_reconcile", "turn_append", "turn_list"],
+        "cap_units": (
+            "max_content_bytes/max_request_body_bytes: UTF-8 bytes; "
+            "max_content_characters: characters (null = unrestricted); "
+            "max_page_limit: rows per page"
+        ),
+    }
 
 
 @mcp.tool()
