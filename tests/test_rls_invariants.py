@@ -171,13 +171,30 @@ class TestRLSEnabled:
 
     async def test_rls_enabled_on_all_classified_tables(self, pool):
         rows = await pool.fetch(
-            "SELECT relname, relrowsecurity FROM pg_class "
-            "WHERE relname = ANY($1::text[])",
+            "SELECT c.relname, c.relrowsecurity FROM pg_class c "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') "
+            "AND c.relname = ANY($1::text[])",
             list(EXPECTED_USER_ID_TABLES),
         )
         enabled = {r["relname"]: r["relrowsecurity"] for r in rows}
         for table in EXPECTED_USER_ID_TABLES:
             assert enabled.get(table) is True, f"RLS not enabled on {table}"
+
+    async def test_rls_check_uses_public_table_not_same_named_relation(self, pool):
+        async with pool.acquire() as conn:
+            transaction = conn.transaction()
+            await transaction.start()
+            try:
+                await conn.execute("CREATE SCHEMA rls_invariant_test")
+                await conn.execute("CREATE TABLE rls_invariant_test.triggers (id int)")
+                await self.test_rls_enabled_on_all_classified_tables(conn)
+
+                await conn.execute("ALTER TABLE public.triggers DISABLE ROW LEVEL SECURITY")
+                with pytest.raises(AssertionError, match="RLS not enabled on triggers"):
+                    await self.test_rls_enabled_on_all_classified_tables(conn)
+            finally:
+                await transaction.rollback()
 
     async def test_service_tables_have_at_least_one_policy(self, pool):
         """Service-exception tables must define at least one policy.
