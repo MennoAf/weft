@@ -478,6 +478,7 @@ class EpisodeCreate(BaseModel):
     project_id: str | None = None
     agent_id: str | None = None
     ttl_hours: float | None = None
+    source_session_id: str | None = Field(default=None, max_length=500)
 
 
 class EpisodeWithMemories(BaseModel):
@@ -566,6 +567,15 @@ class EpisodeTurnCreate(BaseModel):
     def _validate_source_session_id(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError("source_session_id must not be blank")
+        return value
+
+    event_id: str | None = Field(default=None, max_length=512)
+
+    @field_validator("event_id")
+    @classmethod
+    def _validate_event_id(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("event_id must not be blank")
         return value
 
 

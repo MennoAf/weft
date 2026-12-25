@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
+import zlib
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -83,21 +85,67 @@ _REPLAY_PENDING_RETENTION_GUARD = f"""
 _TURN_APPEND_LOCK_NAMESPACE = 0x4554_5552  # 'ETUR'
 
 
+def _positive_int_env(name: str, default: int) -> int:
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def turn_max_content_bytes() -> int:
+    return _positive_int_env("WEFT_TURN_MAX_CONTENT_BYTES", 65536)
+
+
+def turn_max_page_limit() -> int:
+    return _positive_int_env("WEFT_TURN_MAX_PAGE_LIMIT", 200)
+
+
+class TurnEventConflict(RuntimeError):
+    """A replay reused an event ID with a different payload."""
+
+    def __init__(self, event_id: str, reason: str):
+        self.event_id = event_id
+        self.reason = reason
+        super().__init__(f"event_id {event_id!r}: {reason}")
+
+
+class TurnContentTooLarge(ValueError):
+    """Turn content exceeds the live UTF-8 byte cap."""
+
+    def __init__(self, limit_bytes: int, actual_bytes: int):
+        self.limit_bytes = limit_bytes
+        self.actual_bytes = actual_bytes
+        super().__init__(f"turn content is {actual_bytes} bytes (limit {limit_bytes})")
+
+
+def checked_turn_content(content: str) -> bytes:
+    data = content.encode("utf-8")
+    limit = turn_max_content_bytes()
+    if len(data) > limit:
+        raise TurnContentTooLarge(limit, len(data))
+    return data
+
+
 async def append_turn(
     pool: asyncpg.Pool,
     create: EpisodeTurnCreate,
     *,
     embedding: list[float] | None = None,
 ) -> EpisodeTurn:
-    """Append a turn to an episode. Auto-assigns turn_index race-safely.
+    """Append a turn and return the stored row (legacy store interface)."""
+    turn, _ = await append_turn_ex(pool, create, embedding=embedding)
+    return turn
 
-    Race-safety: we take a transaction-scoped Postgres advisory lock keyed
-    to the episode_id. Concurrent appenders to the same episode serialize
-    on the lock; appenders to different episodes proceed in parallel. The
-    lock auto-releases at transaction end. Inside the lock, we compute
-    ``turn_index`` from ``MAX(turn_index)+1`` and INSERT in the same
-    transaction — no UNIQUE-violation retry path needed.
-    """
+
+async def append_turn_ex(
+    pool: asyncpg.Pool,
+    create: EpisodeTurnCreate,
+    *,
+    embedding: list[float] | None = None,
+) -> tuple[EpisodeTurn, bool]:
+    """Serialize appends per episode and report whether the event was replayed."""
+    checked_turn_content(create.content)
     occurred_at = create.occurred_at or datetime.now(timezone.utc)
     token_count = estimate_tokens(create.content)
 
@@ -114,43 +162,64 @@ async def append_turn(
                 lock_key,
             )
 
-            row = await conn.fetchrow(
-                """
-                INSERT INTO episode_turns (
-                    id, episode_id, turn_index, role, content,
-                    occurred_at, embedding, trace_id, source_session_id,
-                    token_count
-                )
-                SELECT
-                    $1,
-                    $2,
-                    COALESCE(MAX(turn_index), -1) + 1,
-                    $3,
-                    $4,
-                    $5,
-                    $6::vector,
-                    $7,
-                    $8,
-                    $9
-                FROM episode_turns
-                WHERE episode_id = $2
-                RETURNING *
-                """,
-                f"et-{_short_id()}",
-                create.episode_id,
-                create.role.value,
-                create.content,
-                occurred_at,
-                embedding,
-                create.trace_id,
-                create.source_session_id,
-                token_count,
-            )
-            if row is None:
-                raise RuntimeError(
-                    f"append_turn returned no row for episode {create.episode_id}"
-                )
-            return _row_to_turn(row)
+            existing = await _find_event(conn, create)
+            if existing is not None:
+                return existing, True
+            try:
+                async with conn.transaction():
+                    row = await _insert_turn(conn, create, occurred_at, token_count, embedding)
+            except asyncpg.UniqueViolationError:
+                # The savepoint leaves the outer transaction usable for the re-read.
+                existing = await _find_event(conn, create)
+                if existing is None:
+                    raise
+                return existing, True
+            return _row_to_turn(row), False
+
+
+async def _find_event(conn, create: EpisodeTurnCreate) -> EpisodeTurn | None:
+    if create.event_id is None:
+        return None
+    row = await conn.fetchrow(
+        "SELECT * FROM episode_turns WHERE episode_id = $1 AND event_id = $2",
+        create.episode_id, create.event_id,
+    )
+    if row is None:
+        return None
+    for field, value in (
+        ("content", create.content), ("role", create.role.value),
+        ("source_session_id", create.source_session_id),
+    ):
+        if row[field] != value:
+            raise TurnEventConflict(create.event_id, f"{field} differs from stored event")
+    return _row_to_turn(row)
+
+
+async def _insert_turn(
+    conn: asyncpg.Connection,
+    create: EpisodeTurnCreate,
+    occurred_at: datetime,
+    token_count: int,
+    embedding: list[float] | None,
+) -> asyncpg.Record:
+    row = await conn.fetchrow(
+        """
+        INSERT INTO episode_turns (
+            id, episode_id, turn_index, role, content, occurred_at,
+            embedding, trace_id, source_session_id, token_count, event_id
+        )
+        SELECT $1, $2, COALESCE(MAX(turn_index), -1) + 1, $3, $4, $5,
+               $6::vector, $7, $8, $9, $10
+        FROM episode_turns WHERE episode_id = $2
+        RETURNING *
+        """,
+        f"et-{_short_id()}", create.episode_id, create.role.value, create.content,
+        occurred_at, embedding, create.trace_id, create.source_session_id,
+        token_count, create.event_id,
+    )
+    if row is None:
+        raise RuntimeError(f"append_turn returned no row for episode {create.episode_id}")
+    return row
 
 
 def _episode_lock_key(episode_id: str) -> int:
@@ -161,8 +230,33 @@ def _episode_lock_key(episode_id: str) -> int:
     (concurrent appenders to different episodes that hash-collide will
     serialize unnecessarily, but correctness is preserved).
     """
-    h = abs(hash(episode_id)) & 0x7FFFFFFF
-    return h
+    return zlib.crc32(episode_id.encode("utf-8")) & 0x7FFFFFFF
+
+
+async def max_turn_index(pool: asyncpg.Pool, episode_id: str, user_id: str) -> int | None:
+    """Highest index visible to this owner, or None for an empty episode."""
+    return await get_db(pool).fetchval(
+        "SELECT MAX(turn_index) FROM episode_turns WHERE episode_id = $1 AND user_id = $2",
+        episode_id, user_id,
+    )
+
+
+async def list_turns_page(
+    pool: asyncpg.Pool, *, episode_id: str, user_id: str, after_turn_index: int,
+    snapshot_max_turn_index: int, limit: int,
+) -> tuple[list[asyncpg.Record], bool]:
+    """Read raw rows within the snapshot; the MCP serializer handles redaction."""
+    rows = await get_db(pool).fetch(
+        """
+        SELECT id AS turn_id, turn_index, event_id, role, content,
+               occurred_at, trace_id, source_session_id
+        FROM episode_turns
+        WHERE episode_id = $1 AND user_id = $2 AND turn_index > $3 AND turn_index <= $4
+        ORDER BY turn_index ASC LIMIT $5
+        """,
+        episode_id, user_id, after_turn_index, snapshot_max_turn_index, limit + 1,
+    )
+    return rows[:limit], len(rows) > limit
 
 
 async def get_turn(pool: asyncpg.Pool, turn_id: str) -> EpisodeTurn | None:
