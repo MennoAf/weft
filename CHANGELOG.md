@@ -9,6 +9,11 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - **Cost summary tool:** `weft_cost_summary` now defaults to the last 30 days instead of all time, keeping the aggregate bounded as the cost table grows. Pass an explicit `since` for a custom window or `all_time=true` for the entire table. (#26)
+- **Prime auto-consolidation:** `weft_prime` no longer starts background consolidation by default — it is CPU- and IO-heavy enough to disturb the serving loop. Set `WEFT_ENABLE_AUTO_CONSOLIDATION=1` to opt in, or schedule `weft auto-consolidate` outside the MCP server.
+
+### Fixed
+
+- **MCP session eviction:** Stateful streamable-HTTP sessions now expire after 30 minutes of inactivity by default, instead of living until the client sends DELETE. Configure the timeout in seconds with `WEFT_SESSION_IDLE_TIMEOUT`; set it to `0` to disable idle eviction.
 
 ## [1.0.0]
 

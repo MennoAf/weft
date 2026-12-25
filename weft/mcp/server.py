@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import os
 import sys
 from contextlib import asynccontextmanager
@@ -425,6 +426,70 @@ def _validate_outbound_connector_env() -> None:
             f"WEFT_OUTBOUND_CONNECTOR must be one of {sorted(_VALID_OUTBOUND_CONNECTORS - {''})} or unset "
             f"(got: {raw!r})"
         )
+
+
+_DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 1800.0
+
+
+def _session_idle_timeout_seconds() -> float | None:
+    """Resolve the MCP session idle timeout from WEFT_SESSION_IDLE_TIMEOUT.
+
+    Unset/blank means the default (30 minutes). ``0`` disables eviction
+    (sessions live until the client sends DELETE). Raises ValueError on
+    non-numeric, negative, or non-finite values.
+    """
+    raw = (os.environ.get("WEFT_SESSION_IDLE_TIMEOUT") or "").strip()
+    if raw == "":
+        return _DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(
+            f"WEFT_SESSION_IDLE_TIMEOUT must be a number of seconds (got: {raw!r})"
+        ) from None
+    if value < 0 or not math.isfinite(value):
+        raise ValueError(
+            "WEFT_SESSION_IDLE_TIMEOUT must be a positive, finite number of "
+            f"seconds (got: {raw!r})"
+        )
+    return value or None
+
+
+def enable_session_idle_eviction() -> None:
+    """Make stateful MCP sessions evict after inactivity.
+
+    Stateful streamable-HTTP sessions live until the client sends DELETE,
+    so abandoned sessions accumulate as asyncio tasks and memory streams —
+    a slow memory leak in long-running HTTP deployments. The MCP SDK
+    supports idle eviction via ``session_idle_timeout`` on its session
+    manager, but fastmcp 3.x constructs the manager without forwarding the
+    parameter. Wrap the constructor to inject it — the SDK reads the value
+    lazily at request time, so every session honors it once set. Called
+    from the HTTP entrypoint before the app is built; stdio deployments
+    are unaffected.
+    """
+    import functools
+
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+
+    timeout = _session_idle_timeout_seconds()
+    if timeout is None:
+        logger.info("MCP session idle eviction disabled (WEFT_SESSION_IDLE_TIMEOUT=0)")
+        return
+
+    original_init = StreamableHTTPSessionManager.__init__
+    if getattr(original_init, "_weft_idle_eviction_patch", False):
+        return
+
+    @functools.wraps(original_init)
+    def _init_with_idle_timeout(self, *args, **kwargs):
+        if kwargs.get("session_idle_timeout") is None:
+            kwargs["session_idle_timeout"] = timeout
+        original_init(self, *args, **kwargs)
+
+    _init_with_idle_timeout._weft_idle_eviction_patch = True  # type: ignore[attr-defined]
+    StreamableHTTPSessionManager.__init__ = _init_with_idle_timeout  # type: ignore[method-assign]
+    logger.info("MCP session idle eviction enabled (%.0fs)", timeout)
 
 
 async def _cancel_background_tasks(
