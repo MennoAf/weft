@@ -128,14 +128,15 @@ async def test_consolidate_if_due_skips_when_recent(pool):
 # --- Primer integration (fire-and-forget) ---
 
 
-async def test_primer_triggers_auto_consolidation(pool, monkeypatch):
-    """weft_prime fires auto-consolidation as a background task."""
+async def test_primer_triggers_auto_consolidation_when_enabled(pool, monkeypatch):
+    """weft_prime fires auto-consolidation as a background task when opted in."""
     import asyncio
     from unittest.mock import AsyncMock, MagicMock
 
     # The background task resolves its schedule owner from the ambient
     # identity; pin it so the test reads the same key the task writes.
     monkeypatch.setenv("WEFT_USER_ID", "primer-owner")
+    monkeypatch.setenv("WEFT_ENABLE_AUTO_CONSOLIDATION", "1")
 
     from weft.cache import NullCache
     from weft.config import WeftConfig
@@ -168,6 +169,65 @@ async def test_primer_triggers_auto_consolidation(pool, monkeypatch):
     meta = await get_metadata(pool, consolidation_schedule_key("primer-owner"))
     assert meta is not None
     assert meta["status"] == "completed"
+
+
+def _consolidation_spawns(spawn_mock) -> list:
+    return [
+        c for c in spawn_mock.call_args_list
+        if c.kwargs.get("name") == "weft-auto-consolidation"
+    ]
+
+
+async def _run_prime_with_spawn_spy(pool):
+    """Build a prime call with spawn_background_task replaced by a mock."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from weft.cache import NullCache
+    from weft.config import WeftConfig
+    from weft.mcp.server import AppContext
+    from weft.mcp.tools import weft_prime
+
+    app = AppContext(
+        pool=pool,
+        cache=NullCache(),
+        embedding=type("FakeEmbed", (), {
+            "embed": staticmethod(AsyncMock(return_value=[0.1] * 768)),
+            "provider_name": "fake",
+            "dimensions": 768,
+        })(),
+        config=WeftConfig(),
+    )
+    spawn = MagicMock()
+    app.spawn_background_task = spawn
+
+    ctx = MagicMock()
+    ctx.request_context.lifespan_context = app
+    ctx.list_roots = AsyncMock(return_value=[])
+
+    result = await weft_prime(ctx)
+    assert "rules" in result  # primer worked
+    return spawn
+
+
+@pytest.mark.parametrize(
+    "env_value",
+    [None, "", "0", "true", "yes", "1", " 1 "],
+)
+async def test_primer_auto_consolidation_gate(pool, monkeypatch, env_value):
+    """Only WEFT_ENABLE_AUTO_CONSOLIDATION=1 schedules the prime task."""
+    monkeypatch.setenv("WEFT_USER_ID", "gate-owner")
+    if env_value is None:
+        monkeypatch.delenv("WEFT_ENABLE_AUTO_CONSOLIDATION", raising=False)
+    else:
+        monkeypatch.setenv("WEFT_ENABLE_AUTO_CONSOLIDATION", env_value)
+
+    spawn = await _run_prime_with_spawn_spy(pool)
+    scheduled = _consolidation_spawns(spawn)
+
+    if env_value is not None and env_value.strip() == "1":
+        assert len(scheduled) == 1
+    else:
+        assert scheduled == []
 
 
 # --- Concurrency safety (advisory lock) ---

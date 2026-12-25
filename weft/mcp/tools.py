@@ -2687,10 +2687,22 @@ async def weft_prime(
         # that don't need user scoping.
         try:
             from weft.consolidation import consolidate_if_due
-            app.spawn_background_task(
-                consolidate_if_due(app.pool),
-                name="weft-auto-consolidation",
-            )
+
+            # Opt-in only: consolidation is CPU- and IO-heavy enough to starve
+            # the serving loop, so the MCP server does not run it from a prime
+            # call by default. Scheduled deployments run `weft auto-consolidate`
+            # out-of-band instead; set WEFT_ENABLE_AUTO_CONSOLIDATION=1 to
+            # restore in-server behavior.
+            if os.environ.get("WEFT_ENABLE_AUTO_CONSOLIDATION", "").strip() == "1":
+                app.spawn_background_task(
+                    consolidate_if_due(app.pool),
+                    name="weft-auto-consolidation",
+                )
+            else:
+                logger.debug(
+                    "Auto-consolidation skipped on server "
+                    "(set WEFT_ENABLE_AUTO_CONSOLIDATION=1 to enable)"
+                )
         except Exception as exc:
             logger.debug("Auto-consolidation scheduling skipped: %s", exc)
 
