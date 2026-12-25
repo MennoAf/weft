@@ -1,4 +1,4 @@
-"""Best-effort masking of credential-shaped literals in turn-list responses."""
+"""Best-effort detection of credential-shaped literals for intake and masking."""
 
 from __future__ import annotations
 
@@ -103,6 +103,16 @@ def _scan(content: str) -> list[tuple[int, int, str]]:
     return spans
 
 
+def credential_reasons(content: str) -> list[str]:
+    """Return distinct tags for surviving spans, in stable category order."""
+    tags = {tag for _, _, tag in _scan(content)}
+    return [
+        tag
+        for tag in ("provider_token", "connection_string", "keyword_entropy", "bearer_token")
+        if tag in tags
+    ]
+
+
 def redact_credentials(content: str) -> tuple[str, int]:
     """Return masked text and the number of credential-shaped spans masked."""
     spans = _scan(content)
@@ -118,6 +128,11 @@ def redact_credentials(content: str) -> tuple[str, int]:
 def _env_flag(name: str, default: bool) -> bool:
     raw = os.environ.get(name, "").strip().lower()
     return raw not in _FALSE_VALUES if raw else default
+
+
+def credential_guard_enabled() -> bool:
+    """Return the live flag for credential intake quarantine (default on)."""
+    return _env_flag("WEFT_CREDENTIAL_GUARD_ENABLED", True)
 
 
 def turn_list_redact_default() -> bool:

@@ -26,6 +26,7 @@ To inspect what's actually in effect: `weft config show` prints the resolved con
 | `WEFT_OAUTH_ENABLED` | Enable Supabase JWT fallback when the bearer doesn't match a token row | `0` |
 | `SUPABASE_JWT_AUDIENCE` | Expected `aud` claim when verifying Supabase JWTs (JWKS and HS256 modes; see [user identity](user-identity.md)) | `authenticated` |
 | `WEFT_USER_ID` | Override the local user identity for this process | unset |
+| `WEFT_CREDENTIAL_GUARD_ENABLED` | Flags new memory inserts containing credential-shaped text for supervisor review, regardless of caller mode. Set to `0`, `false`, `no`, or `off` (case-insensitive; surrounding whitespace ignored) to disable. This controls recall visibility only: it does not mask, reject, or prevent storage of secrets. Deduplication, merges, and other write paths may bypass the guard. Rotate any exposed credentials. | on |
 | `WEFT_SESSION_IDLE_TIMEOUT` | Seconds of inactivity before a stateful MCP streamable-HTTP session is evicted. Unset/blank → `1800`; `0` disables eviction (sessions live until the client sends DELETE); malformed, negative, or non-finite values fail startup. Applied on HTTP launches before the app is built; stdio is unaffected and no hot reload — restart to change. | `1800` |
 | `WEFT_ENABLE_AUTO_CONSOLIDATION` | Opt-in: when set to exactly `1`, `weft_prime` schedules background consolidation as before. Otherwise the MCP server leaves consolidation to a scheduled `weft auto-consolidate` job run out-of-band (give the job the owner identity and database configuration it needs). | off |
 

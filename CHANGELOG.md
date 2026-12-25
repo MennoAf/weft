@@ -19,6 +19,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **MCP session eviction:** Stateful streamable-HTTP sessions now expire after 30 minutes of inactivity by default, instead of living until the client sends DELETE. Configure the timeout in seconds with `WEFT_SESSION_IDLE_TIMEOUT`; set it to `0` to disable idle eviction.
 
+### Security
+
+- **Memory intake:** New memories containing credential-shaped text are held for supervisor review instead of appearing in ordinary recall. The original content is still stored. Set `WEFT_CREDENTIAL_GUARD_ENABLED=off` to disable credential checks without disabling instruction review.
+
 ## [1.0.0]
 
 Weft 1.0.0 is the first stable release. It makes memory updates safer, improves recall routing and counts, and tightens access controls.
