@@ -25,6 +25,18 @@ from weft.mcp.tools import weft_turn_append
 from weft.models import EpisodeCreate
 
 
+@pytest.fixture(autouse=True)
+def _bind_caller_to_pool_owner():
+    from tests.conftest import DEFAULT_TEST_USER_ID
+    from weft.auth import current_user_id
+
+    token = current_user_id.set(DEFAULT_TEST_USER_ID)
+    try:
+        yield
+    finally:
+        current_user_id.reset(token)
+
+
 _FAKE_EMBEDDING = [0.1] * 768
 
 

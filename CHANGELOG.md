@@ -6,6 +6,10 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+
+- **Wick turn connector:** Reconcile source sessions, list turns under a stable snapshot, and check connector capabilities. `weft_turn_append` accepts `event_id` for idempotent retries and `project_id` for scope enforcement. Turn listing isolates projects and supports optional read-side credential masking.
+
 ### Changed
 
 - **Cost summary tool:** `weft_cost_summary` now defaults to the last 30 days instead of all time, keeping the aggregate bounded as the cost table grows. Pass an explicit `since` for a custom window or `all_time=true` for the entire table. (#26)
