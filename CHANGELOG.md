@@ -6,6 +6,12 @@ This changelog follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [1.0.1]
+
+### Upgrade notes
+
+- **Restricted hosted deployments:** Stop old writers, then have the database owner run `weft migrate` with 1.0.1 before starting the restricted runtime in `WEFT_MIGRATION_MODE=verify`. The migration adds v79 without rerunning v89; the highest version remains v89. Version 1.0.0 in verify mode rejects the upgraded ledger. See the [migration guide](docs/database-schema.md).
+
 ### Added
 
 - **Wick turn connector:** Reconcile source sessions, list turns under a stable snapshot, and check connector capabilities. `weft_turn_append` accepts `event_id` for idempotent retries and `project_id` for scope enforcement. Turn listing isolates projects and supports optional read-side credential masking.
