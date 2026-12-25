@@ -14,6 +14,7 @@ import asyncpg
 
 from weft.auth import current_user_id, get_caller_mode
 from weft.config import RetrievalConfig
+from weft.credential_scan import credential_guard_enabled, credential_reasons
 from weft.db.connection import acquire, get_db
 from weft.models import (
     Memory,
@@ -77,6 +78,8 @@ async def store_memory(
       absolute system paths, API endpoints) land in
       ``review_status='pending_review'`` and stay out of retrieval until
       the supervisor reviews them via :mod:`weft.quarantine`.
+    * Credential-shaped literals also enter pending review, regardless of
+      caller mode, unless ``WEFT_CREDENTIAL_GUARD_ENABLED`` is disabled.
     """
     memory_id = _weft_id()
     now = datetime.now(timezone.utc)
@@ -87,11 +90,15 @@ async def store_memory(
     project_facets = sorted(normalized_facets)
     write_provenance = get_caller_mode()
     review_status = "active"
-    if write_provenance == "agent" and looks_like_instruction(create.content):
+    credential_tags = credential_reasons(create.content) if credential_guard_enabled() else []
+    if credential_tags or (
+        write_provenance == "agent" and looks_like_instruction(create.content)
+    ):
         review_status = "pending_review"
         logger.info(
-            "quarantine: agent-provenance write flagged as pending_review (id=%s)",
+            "quarantine: write flagged as pending_review (id=%s, credential_tags=%s)",
             memory_id,
+            credential_tags,
         )
 
     db = get_db(pool)
