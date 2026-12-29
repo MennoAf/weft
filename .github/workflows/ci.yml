@@ -109,3 +109,28 @@ jobs:
 
       - name: Run bounded migration and persistence smoke
         run: python scripts/rc_smoke.py --image weft-rc-ci:${{ github.sha }}
+
+  migration-compatibility:
+    name: Two-version migration compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source and pinned release history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Rehearse upgrade and rollback
+        run: >-
+          python3 scripts/migration_smoke.py
+          --fixture scripts/migration_fixtures/weft-1.0.0-to-1.0.1.json
+          --evidence migration-compatibility.json
+
+      - name: Upload migration evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: migration-compatibility
+          path: migration-compatibility.json
+          if-no-files-found: error

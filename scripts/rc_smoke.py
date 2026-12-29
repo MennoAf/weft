@@ -10,38 +10,10 @@ the installed artifact rather than the source checkout.
 from __future__ import annotations
 
 import argparse
-import subprocess
-import sys
-import time
-import uuid
+from docker_smoke import DockerSmoke, SmokeError
 
 
-def run(command: list[str], *, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    """Run a command and raise with its captured output on failure."""
-    result = subprocess.run(command, text=True, capture_output=True, env=env)
-    if result.returncode:
-        print(result.stdout, end="")
-        print(result.stderr, end="", file=sys.stderr)
-        raise SystemExit(result.returncode)
-    return result
-
-
-def wait_for(container: str, command: list[str], timeout: float) -> None:
-    """Wait until a command executed in *container* succeeds."""
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        result = subprocess.run(
-            ["docker", "exec", container, *command],
-            text=True,
-            capture_output=True,
-        )
-        if result.returncode == 0:
-            return
-        time.sleep(2)
-    raise RuntimeError(f"Timed out waiting for {container}: {' '.join(command)}")
-
-
-def probe(image: str, network: str, dsn: str, phase: str, sentinel: str) -> str:
+def probe(lab: DockerSmoke, image: str, dsn: str, phase: str, sentinel: str) -> str:
     """Run one application probe inside the RC image on the private network."""
     code = r'''
 import asyncio
@@ -101,14 +73,13 @@ async def main():
 
 asyncio.run(main())
 '''
-    result = run(
-        [
-            "docker", "run", "--rm", "--network", network,
-            "-e", f"WEFT_DATABASE_URL={dsn}",
-            "-e", "WEFT_REDIS_URL=redis://rc-redis:6379",
-            "-e", "WEFT_TESTING=1",
-            image, "/app/.venv/bin/python", "-c", code, dsn, phase, sentinel,
-        ]
+    result = lab.docker(
+        "run", "--rm", "--name", lab.container(f"probe-{phase}"), "--network", lab.network,
+        "-e", f"WEFT_DATABASE_URL={dsn}",
+        "-e", "WEFT_REDIS_URL=redis://rc-redis:6379",
+        "-e", "WEFT_TESTING=1",
+        image, "/app/.venv/bin/python", "-c", code, dsn, phase, sentinel,
+        timeout=120,
     )
     return result.stdout
 
@@ -119,41 +90,34 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=90.0, help="Readiness timeout in seconds")
     args = parser.parse_args()
 
-    suffix = uuid.uuid4().hex[:10]
-    network = f"weft-rc-smoke-{suffix}"
-    postgres = f"rc-postgres-{suffix}"
-    redis = f"rc-redis-{suffix}"
-    dsn = f"postgresql://weft:weft_local@{postgres}:5432/weft"
-    sentinel = f"Weft RC smoke sentinel {suffix}"
-    resources = [postgres, redis]
     try:
-        run(["docker", "network", "create", network])
-        run(
-            [
-                "docker", "run", "-d", "--name", postgres, "--network", network,
+        with DockerSmoke("weft-rc-smoke") as lab:
+            postgres = lab.container("postgres")
+            redis = lab.container("redis")
+            dsn = f"postgresql://weft:weft_local@{postgres}:5432/weft"
+            sentinel = f"Weft RC smoke sentinel {lab.suffix}"
+            lab.docker(
+                "run", "-d", "--name", postgres, "--network", lab.network,
                 "-e", "POSTGRES_DB=weft", "-e", "POSTGRES_USER=weft",
                 "-e", "POSTGRES_PASSWORD=weft_local", "pgvector/pgvector:pg16",
-            ]
-        )
-        run(
-            [
-                "docker", "run", "-d", "--name", redis, "--network", network,
+                timeout=120,
+            )
+            lab.docker(
+                "run", "-d", "--name", redis, "--network", lab.network,
                 "--network-alias", "rc-redis", "redis:7-alpine",
-                "redis-server", "--appendonly", "yes",
-            ]
-        )
-        wait_for(postgres, ["pg_isready", "-U", "weft", "-d", "weft"], args.timeout)
-        wait_for(redis, ["redis-cli", "ping"], args.timeout)
-        print(probe(args.image, network, dsn, "init", sentinel), end="")
-        run(["docker", "restart", postgres])
-        wait_for(postgres, ["pg_isready", "-U", "weft", "-d", "weft"], args.timeout)
-        print(probe(args.image, network, dsn, "verify", sentinel), end="")
-        print("RC Docker smoke passed")
-        return 0
-    finally:
-        for container in resources:
-            subprocess.run(["docker", "rm", "-f", container], capture_output=True)
-        subprocess.run(["docker", "network", "rm", network], capture_output=True)
+                "redis-server", "--appendonly", "yes", timeout=120,
+            )
+            ready = ["pg_isready", "-h", "127.0.0.1", "-U", "weft", "-d", "weft"]
+            lab.wait_for(postgres, ready, args.timeout)
+            lab.wait_for(redis, ["redis-cli", "ping"], args.timeout)
+            print(probe(lab, args.image, dsn, "init", sentinel), end="")
+            lab.docker("restart", postgres)
+            lab.wait_for(postgres, ready, args.timeout)
+            print(probe(lab, args.image, dsn, "verify", sentinel), end="")
+    except SmokeError as exc:
+        raise SystemExit(str(exc)) from None
+    print("RC Docker smoke passed")
+    return 0
 
 
 if __name__ == "__main__":

@@ -1,0 +1,26 @@
+{
+  "fixture_version": 1,
+  "name": "weft-1.0.0-to-1.0.1",
+  "adapter": "weft",
+  "artifacts": {
+    "baseline": {
+      "ref": "899390c20783383cc3b530bd72759b536c3e3029",
+      "commit": "899390c20783383cc3b530bd72759b536c3e3029"
+    },
+    "candidate": {
+      "ref": "refs/tags/v1.0.1",
+      "commit": "02a4ad062ba2b18b81638b127c96bd201f4db51c"
+    }
+  },
+  "database": {
+    "image": "pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b",
+    "name": "weft",
+    "owner": "weft"
+  },
+  "ledger": {"baseline_present": [89], "added": [79]},
+  "pre_apply_rejection": "pending versions=[79]",
+  "rollback": {
+    "policy": "restore_required",
+    "rejection": "unknown applied versions=[79]"
+  }
+}
