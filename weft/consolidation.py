@@ -616,6 +616,18 @@ def _duplicate_direction(
     return keep_row["id"], archive_row["id"]
 
 
+async def _has_navigation_links(conn, memory_id: str) -> bool:
+    # Entity and episode context only show active memories. Keep these rows
+    # active rather than moving their links to a different historical record.
+    return await conn.fetchval(
+        """
+        SELECT EXISTS (SELECT 1 FROM entity_mentions WHERE memory_id = $1)
+            OR EXISTS (SELECT 1 FROM episode_memories WHERE memory_id = $1)
+        """,
+        memory_id,
+    )
+
+
 async def _commit_duplicate_merge(
     conn: asyncpg.Connection,
     *,
@@ -652,6 +664,8 @@ async def _commit_duplicate_merge(
             )
             return None
         keep_id, archive_id = direction
+        if await _has_navigation_links(conn, archive_id):
+            return None
         if uid is not None:
             archived = await conn.fetchval(
                 "UPDATE memories SET status = $1, updated_at = now()"
@@ -736,10 +750,11 @@ async def _find_duplicates(
     scan position advances so the sweep reaches its later pages instead of
     stalling on a window it cannot write.
 
-    Returns list of (kept_id, archived_id) tuples.
+    A would-be loser linked from an entity or episode stays active so it
+    remains visible in that context. Returns (final_keeper_id, archived_id)
+    tuples for this pass; stored supersedes edges retain the actual merge order.
     """
-    merged: list[tuple[str, str]] = []
-    seen_archived: set[str] = set()
+    keeper_by_archived: dict[str, str] = {}
     # Set when a write is refused for missing identity: the rest of the
     # bounded window completes read-only instead of failing the pass here.
     identity_refusal: str | None = None
@@ -752,7 +767,7 @@ async def _find_duplicates(
     )
 
     for mem in memories:
-        if mem.id in seen_archived:
+        if mem.id in keeper_by_archived:
             continue
 
         embedding = embedding_map.get(mem.id)
@@ -768,7 +783,7 @@ async def _find_duplicates(
 
         for result in similar:
             other = result.memory
-            if other.id == mem.id or other.id in seen_archived:
+            if other.id == mem.id or other.id in keeper_by_archived:
                 continue
             if result.similarity >= threshold:
                 # Pinned memories are always kept
@@ -808,6 +823,8 @@ async def _find_duplicates(
                 # Snapshot direction: advisory only in dry-run; the committed
                 # merge re-derives the survivor from the locked rows.
                 keep_id, archive_id = keep.id, archive.id
+                if dry_run and await _has_navigation_links(get_db(pool), archive_id):
+                    continue
                 if not dry_run and identity_refusal is None:
                     try:
                         await _require_relationship_identity(pool, "duplicate")
@@ -831,12 +848,13 @@ async def _find_duplicates(
                     # re-targeted the survivor is what gets reported.
                     keep_id, archive_id = committed
 
-                merged.append((keep_id, archive_id))
-                seen_archived.add(archive_id)
+                keeper_by_archived[archive_id] = keep_id
                 logger.debug(
                     "Merged duplicate: kept %s, archived %s (sim=%.3f)",
                     keep_id, archive_id, result.similarity,
                 )
+                if archive_id == mem.id:
+                    break  # Preview must stop using the archived anchor too.
 
     if not dry_run:
         if identity_refusal is not None:
@@ -854,7 +872,14 @@ async def _find_duplicates(
         # re-examines the same window.
         await _advance_scan_cursor(pool, cursor_key, next_cursor)
 
-    return merged
+    # A keeper can itself be archived later in this pass. Report the final
+    # survivor without rewriting the stored supersedes history. Resolve newer
+    # entries first, since neither endpoint of a merge was previously archived.
+    final_keepers: dict[str, str] = {}
+    for archive_id in reversed(keeper_by_archived):
+        keep_id = keeper_by_archived[archive_id]
+        final_keepers[archive_id] = final_keepers.get(keep_id, keep_id)
+    return [(final_keepers[archive_id], archive_id) for archive_id in keeper_by_archived]
 
 
 async def find_duplicates(
